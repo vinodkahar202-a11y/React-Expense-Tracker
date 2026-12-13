@@ -1,0 +1,6922 @@
+﻿
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\App.js =====
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  View,
+  Text,
+  ActivityIndicator,
+  StatusBar,
+  StyleSheet,
+  TouchableOpacity,
+  AppState,
+} from 'react-native';
+import {
+  NavigationContainer,
+  createNavigationContainerRef,
+} from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import ErrorBoundary from './src/core/components/ErrorBoundary';
+import { setSessionExpiredHandler } from './src/core/api/apiClient';
+import { COLORS, RADIUS } from './src/theme/tokens';
+
+import { getToken } from './src/services/session';
+import { getDB } from './src/db/database';
+import { syncExpenses, startAutoSyncListener } from './src/services/sync';
+
+import LoginScreen from './src/screens/LoginScreen';
+import RegisterScreen from './src/screens/RegisterScreen';
+import DashboardScreen from './src/screens/DashboardScreen';
+import ExpenseFormScreen from './src/screens/ExpenseFormScreen';
+import ExpenseListScreen from './src/screens/ExpenseListScreen';
+import ProfileScreen from './src/screens/ProfileScreen';
+import {
+  initMonitoring,
+  wrapRootApp,
+  setMonitoringUser,
+} from './src/core/monitoring/sentry';
+
+initMonitoring();
+
+const Stack = createNativeStackNavigator();
+
+// Global ref for push notifications & deep-link navigation
+export const navigationRef = createNavigationContainerRef();
+
+const SYNC_COOLDOWN_MS = 30 * 1000;
+
+/* =========================================================
+   BRANDED SPLASH & BOOT ERROR VIEWS
+========================================================= */
+
+const SplashView = () => (
+  <View style={styles.splashContainer}>
+    <StatusBar barStyle="light-content" backgroundColor={COLORS.heroBg} />
+
+    <View style={styles.splashLogoBox}>
+      <Text style={styles.splashLogoSymbol}>₹</Text>
+    </View>
+
+    <Text style={styles.splashTitle}>Smart Expense</Text>
+    <Text style={styles.splashSubtitle}>OFFLINE-FIRST EXPENSE MANAGER</Text>
+
+    <ActivityIndicator
+      color={COLORS.accent}
+      size="small"
+      style={styles.splashLoader}
+    />
+  </View>
+);
+
+const BootErrorView = ({ message, onRetry }) => (
+  <View style={styles.errorContainer}>
+    <StatusBar barStyle="dark-content" backgroundColor={COLORS.bg} />
+
+    <View style={styles.errorIconCircle}>
+      <Text style={styles.errorIconText}>!</Text>
+    </View>
+
+    <Text style={styles.errorTitle}>Unable to start app</Text>
+    <Text style={styles.errorSubtitle}>
+      {message || 'Local storage could not be initialized. Please retry.'}
+    </Text>
+
+    <TouchableOpacity
+      style={styles.retryButton}
+      activeOpacity={0.8}
+      onPress={onRetry}
+    >
+      <Text style={styles.retryButtonText}>Try Again</Text>
+    </TouchableOpacity>
+  </View>
+);
+
+/* =========================================================
+   ROOT APP
+========================================================= */
+
+function App() {
+  const [bootState, setBootState] = useState('loading'); // 'loading' | 'ready' | 'error'
+  const [bootError, setBootError] = useState('');
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+
+  const lastSyncRef = useRef(0);
+  const appStateRef = useRef(AppState.currentState);
+
+  const handleChanged = useCallback(() => {
+    setRefresh(prev => prev + 1);
+  }, []);
+
+  const triggerSilentSync = useCallback(
+    (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastSyncRef.current < SYNC_COOLDOWN_MS) {
+        return;
+      }
+      lastSyncRef.current = now;
+      syncExpenses({ silent: true })
+        .then(count => {
+          if (count > 0) {
+            handleChanged();
+          }
+        })
+        .catch(() => {
+          // Offline ya temporary network issue — user ka local data safe hai
+        });
+    },
+    [handleChanged],
+  );
+
+  const bootstrapApp = useCallback(async () => {
+    setBootState('loading');
+    setBootError('');
+
+    try {
+      await getDB();
+      const token = await getToken();
+      const hasSession = Boolean(token);
+
+      setLoggedIn(hasSession);
+      setBootState('ready');
+
+      if (hasSession) {
+        triggerSilentSync(true);
+      }
+    } catch (e) {
+      setBootError(e?.message || 'Database initialization failed.');
+      setBootState('error');
+    }
+  }, [triggerSilentSync]);
+
+  // Initial App Boot + Global 401 Session Expiry Listener
+  useEffect(() => {
+    bootstrapApp();
+
+    setSessionExpiredHandler(() => {
+      setMonitoringUser(null);
+      setLoggedIn(false);
+    });
+
+    return () => {
+      setSessionExpiredHandler(null);
+    };
+  }, [bootstrapApp]);
+
+  // Internet offline -> online aate hi pending expenses auto-sync honge
+  useEffect(() => {
+    if (!loggedIn) return undefined;
+
+    const unsubscribeNetInfo = startAutoSyncListener(() => {
+      handleChanged();
+    });
+
+    return () => unsubscribeNetInfo();
+  }, [loggedIn, handleChanged]);
+
+  // Auto silent sync when app returns to foreground
+  useEffect(() => {
+    if (!loggedIn) return undefined;
+
+    const subscription = AppState.addEventListener('change', nextState => {
+      const wasBackground =
+        appStateRef.current === 'background' ||
+        appStateRef.current === 'inactive';
+
+      if (wasBackground && nextState === 'active') {
+        triggerSilentSync(false);
+      }
+      appStateRef.current = nextState;
+    });
+
+    return () => subscription.remove();
+  }, [loggedIn, triggerSilentSync]);
+
+  const handleLoggedIn = useCallback(() => {
+    setLoggedIn(true);
+    triggerSilentSync(true);
+  }, [triggerSilentSync]);
+
+  const handleLogout = useCallback(() => {
+    lastSyncRef.current = 0;
+    setMonitoringUser(null);
+    setLoggedIn(false);
+  }, []);
+
+  return (
+    <SafeAreaProvider>
+      <ErrorBoundary onReset={bootstrapApp}>
+        {bootState === 'loading' ? (
+          <SplashView />
+        ) : bootState === 'error' ? (
+          <BootErrorView message={bootError} onRetry={bootstrapApp} />
+        ) : (
+          <>
+            <StatusBar barStyle="dark-content" backgroundColor={COLORS.bg} />
+
+            <NavigationContainer ref={navigationRef}>
+              <Stack.Navigator
+                screenOptions={{
+                  headerStyle: { backgroundColor: COLORS.bg },
+                  headerTintColor: COLORS.textPrimary,
+                  headerShadowVisible: false,
+                  headerBackTitleVisible: false,
+                  headerTitleStyle: {
+                    fontSize: 17,
+                    fontWeight: '700',
+                    color: COLORS.textPrimary,
+                  },
+                  contentStyle: { backgroundColor: COLORS.bg },
+                  animation: 'slide_from_right',
+                }}
+              >
+                {!loggedIn ? (
+                  <>
+                    <Stack.Screen
+                      name="Login"
+                      options={{ headerShown: false }}
+                    >
+                      {props => (
+                        <LoginScreen {...props} onLoggedIn={handleLoggedIn} />
+                      )}
+                    </Stack.Screen>
+
+                    <Stack.Screen
+                      name="Register"
+                      options={{ title: 'Create Account' }}
+                      component={RegisterScreen}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <Stack.Screen
+                      name="Dashboard"
+                      options={{ headerShown: false }}
+                    >
+                      {props => (
+                        <DashboardScreen
+                          {...props}
+                          refreshKey={refresh}
+                          onLogout={handleLogout}
+                          onChanged={handleChanged}
+                        />
+                      )}
+                    </Stack.Screen>
+
+                    <Stack.Screen
+                      name="ExpenseForm"
+                      options={{ title: 'Expense' }}
+                    >
+                      {props => (
+                        <ExpenseFormScreen
+                          {...props}
+                          onChanged={handleChanged}
+                        />
+                      )}
+                    </Stack.Screen>
+
+                    <Stack.Screen
+                      name="ExpenseList"
+                      options={{ title: 'All Expenses' }}
+                    >
+                      {props => (
+                        <ExpenseListScreen
+                          {...props}
+                          refreshKey={refresh}
+                          onChanged={handleChanged}
+                        />
+                      )}
+                    </Stack.Screen>
+
+                    <Stack.Screen
+                      name="Profile"
+                      options={{ title: 'User Profile' }}
+                      component={ProfileScreen}
+                    />
+                  </>
+                )}
+              </Stack.Navigator>
+            </NavigationContainer>
+          </>
+        )}
+      </ErrorBoundary>
+    </SafeAreaProvider>
+  );
+}
+
+/* =========================================================
+   STYLES
+========================================================= */
+
+const styles = StyleSheet.create({
+  splashContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.heroBg,
+    paddingHorizontal: 24,
+  },
+  splashLogoBox: {
+    width: 68,
+    height: 68,
+    borderRadius: 20,
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 18,
+  },
+  splashLogoSymbol: {
+    fontSize: 32,
+    fontWeight: '800',
+    color: COLORS.accent,
+  },
+  splashTitle: {
+    fontSize: 26,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    color: '#FFFFFF',
+  },
+  splashSubtitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.8,
+    color: '#94A3B8',
+    marginTop: 6,
+  },
+  splashLoader: {
+    marginTop: 28,
+  },
+
+  /* BOOT ERROR */
+  errorContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.bg,
+    paddingHorizontal: 28,
+  },
+  errorIconCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 16,
+    backgroundColor: COLORS.dangerBg,
+    borderWidth: 1,
+    borderColor: COLORS.dangerBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 16,
+  },
+  errorIconText: {
+    fontSize: 26,
+    fontWeight: '800',
+    color: COLORS.dangerText,
+  },
+  errorTitle: {
+    fontSize: 19,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+    marginBottom: 8,
+  },
+  errorSubtitle: {
+    fontSize: 14,
+    color: COLORS.textSecondary,
+    textAlign: 'center',
+    lineHeight: 20,
+    marginBottom: 24,
+  },
+  retryButton: {
+    backgroundColor: COLORS.heroBg,
+    paddingHorizontal: 28,
+    paddingVertical: 13,
+    borderRadius: RADIUS.md,
+  },
+  retryButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+});
+
+export default wrapRootApp(App);
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\package.json =====
+{
+  "name": "SmartExpenseTracker",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "android": "react-native run-android",
+    "ios": "react-native run-ios",
+    "start": "react-native start"
+  },
+  "dependencies": {
+    "@react-native-async-storage/async-storage": "^2.2.0",
+    "@react-native-community/netinfo": "^12.0.1",
+    "@react-native-documents/picker": "^12.1.0",
+    "@react-navigation/native": "^7.5.2",
+    "@react-navigation/native-stack": "^7.21.1",
+    "@sentry/react-native": "^8.39.0",
+    "axios": "^1.22.0",
+    "react": "19.1.0",
+    "react-native": "0.80.2",
+    "react-native-config": "^1.7.2",
+    "react-native-date-picker": "^5.0.13",
+    "react-native-image-picker": "^8.3.0",
+    "react-native-keychain": "^10.0.0",
+    "react-native-safe-area-context": "^5.11.1",
+    "react-native-screens": "4.18.0",
+    "react-native-sqlite-storage": "^6.0.1",
+    "react-native-zip-archive": "^7.1.3"
+  },
+  "devDependencies": {
+    "@react-native-community/cli": "^19.1.1",
+    "@react-native-community/cli-platform-android": "^19.1.1",
+    "@react-native-community/cli-platform-ios": "^19.1.1",
+    "@react-native/babel-preset": "0.80.2",
+    "@react-native/eslint-config": "0.80.2",
+    "@react-native/metro-config": "0.80.2",
+    "@react-native/typescript-config": "0.80.2",
+    "babel-plugin-transform-remove-console": "^6.9.4"
+  }
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\babel.config.js =====
+module.exports = {
+  presets: ['module:@react-native/babel-preset'],
+  env: {
+    production: {
+      plugins: [
+        ['transform-remove-console', { exclude: ['error', 'warn'] }],
+      ],
+    },
+  },
+};
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\metro.config.js =====
+const { getDefaultConfig, mergeConfig } = require('@react-native/metro-config');
+
+/**
+ * Metro configuration
+ * https://reactnative.dev/docs/metro
+ *
+ * @type {import('@react-native/metro-config').MetroConfig}
+ */
+const config = {};
+
+module.exports = mergeConfig(getDefaultConfig(__dirname), config);
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\android\build.gradle =====
+buildscript {
+    ext {
+        buildToolsVersion = "36.0.0"
+        minSdkVersion = 24
+        compileSdkVersion = 36
+        targetSdkVersion = 36
+        ndkVersion = "27.1.12297006"
+        kotlinVersion = "2.2.0"
+    }
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath("com.android.tools.build:gradle")
+        classpath("com.facebook.react:react-native-gradle-plugin")
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin")
+    }
+}
+android {
+    ...
+    signingConfigs {
+        release {
+            if (project.hasProperty('MYAPP_UPLOAD_STORE_FILE')) {
+                storeFile file(MYAPP_UPLOAD_STORE_FILE)
+                storePassword MYAPP_UPLOAD_STORE_PASSWORD
+                keyAlias MYAPP_UPLOAD_KEY_ALIAS
+                keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+}
+
+apply plugin: "com.facebook.react.rootproject"
+project.ext.envConfigFiles = [
+    debug: ".env",
+    release: ".env.production",
+]
+apply from: project(':react-native-config').projectDir.getPath() + "/dotenv.gradle"
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\android\app\build.gradle =====
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "com.facebook.react"
+
+/**
+ * This is the configuration block to customize your React Native Android app.
+ * By default you don't need to apply any configuration, just uncomment the lines you need.
+ */
+react {
+    /* Folders */
+    //   The root of your project, i.e. where "package.json" lives. Default is '../..'
+    // root = file("../../")
+    //   The folder where the react-native NPM package is. Default is ../../node_modules/react-native
+    // reactNativeDir = file("../../node_modules/react-native")
+    //   The folder where the react-native Codegen package is. Default is ../../node_modules/@react-native/codegen
+    // codegenDir = file("../../node_modules/@react-native/codegen")
+    //   The cli.js file which is the React Native CLI entrypoint. Default is ../../node_modules/react-native/cli.js
+    // cliFile = file("../../node_modules/react-native/cli.js")
+
+    /* Variants */
+    //   The list of variants to that are debuggable. For those we're going to
+    //   skip the bundling of the JS bundle and the assets. Default is "debug", "debugOptimized".
+    //   If you add flavors like lite, prod, etc. you'll have to list your debuggableVariants.
+    // debuggableVariants = ["liteDebug", "liteDebugOptimized", "prodDebug", "prodDebugOptimized"]
+
+    /* Bundling */
+    //   A list containing the node command and its flags. Default is just 'node'.
+    // nodeExecutableAndArgs = ["node"]
+    //
+    //   The command to run when bundling. By default is 'bundle'
+    // bundleCommand = "ram-bundle"
+    //
+    //   The path to the CLI configuration file. Default is empty.
+    // bundleConfig = file(../rn-cli.config.js)
+    //
+    //   The name of the generated asset file containing your JS bundle
+    // bundleAssetName = "MyApplication.android.bundle"
+    //
+    //   The entry file for bundle generation. Default is 'index.android.js' or 'index.js'
+    // entryFile = file("../js/MyApplication.android.js")
+    //
+    //   A list of extra flags to pass to the 'bundle' commands.
+    //   See https://github.com/react-native-community/cli/blob/main/docs/commands.md#bundle
+    // extraPackagerArgs = []
+
+    /* Hermes Commands */
+    //   The hermes compiler command to run. By default it is 'hermesc'
+    // hermesCommand = "$rootDir/my-custom-hermesc/bin/hermesc"
+    //
+    //   The list of flags to pass to the Hermes compiler. By default is "-O", "-output-source-map"
+    // hermesFlags = ["-O", "-output-source-map"]
+
+    /* Autolinking */
+    autolinkLibrariesWithApp()
+}
+
+/**
+ * Set this to true to Run Proguard on Release builds to minify the Java bytecode.
+ */
+def enableProguardInReleaseBuilds = false
+
+/**
+ * The preferred build flavor of JavaScriptCore (JSC)
+ *
+ * For example, to use the international variant, you can use:
+ * `def jscFlavor = io.github.react-native-community:jsc-android-intl:2026004.+`
+ *
+ * The international variant includes ICU i18n library and necessary data
+ * allowing to use e.g. `Date.toLocaleString` and `String.localeCompare` that
+ * give correct results when using with locales other than en-US. Note that
+ * this variant is about 6MiB larger per architecture than default.
+ */
+def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
+
+android {
+    ndkVersion rootProject.ext.ndkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    compileSdk rootProject.ext.compileSdkVersion
+
+    namespace "com.formapp"
+    defaultConfig {
+        applicationId "com.formapp"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "1.0"
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            // Caution! In production, you need to generate your own keystore file.
+            // see https://reactnative.dev/docs/signed-apk-android.
+            signingConfig signingConfigs.debug
+            minifyEnabled enableProguardInReleaseBuilds
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+}
+
+dependencies {
+    // The version of react-native is set by the React Native Gradle Plugin
+    implementation("com.facebook.react:react-android")
+
+    if (hermesEnabled.toBoolean()) {
+        implementation("com.facebook.react:hermes-android")
+    } else {
+        implementation jscFlavor
+    }
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\android\gradle.properties =====
+# Project-wide Gradle settings.
+
+# IDE (e.g. Android Studio) users:
+# Gradle settings configured through the IDE *will override*
+# any settings specified in this file.
+
+# For more details on how to configure your build environment visit
+# http://www.gradle.org/docs/current/userguide/build_environment.html
+
+# Specifies the JVM arguments used for the daemon process.
+# The setting is particularly useful for tweaking memory settings.
+# Default value: -Xmx512m -XX:MaxMetaspaceSize=256m
+org.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m
+
+# When configured, Gradle will run in incubating parallel mode.
+# This option should only be used with decoupled projects. More details, visit
+# http://www.gradle.org/docs/current/userguide/multi_project_builds.html#sec:decoupled_projects
+# org.gradle.parallel=true
+
+# AndroidX package structure to make it clearer which packages are bundled with the
+# Android operating system, and which are packaged with your app's APK
+# https://developer.android.com/topic/libraries/support-library/androidx-rn
+android.useAndroidX=true
+
+# Use this property to specify which architecture you want to build.
+# You can also override it from the CLI using
+# ./gradlew <task> -PreactNativeArchitectures=x86_64
+reactNativeArchitectures=armeabi-v7a,arm64-v8a,x86,x86_64
+
+# Use this property to enable support to the new architecture.
+# This will allow you to use TurboModules and the Fabric render in
+# your application. You should enable this flag either if you want
+# to write custom TurboModules/Fabric components OR use libraries that
+# are providing them.
+newArchEnabled=true
+
+# Use this property to enable or disable the Hermes JS engine.
+# If set to false, you will be using JSC instead.
+hermesEnabled=true
+
+# Use this property to enable edge-to-edge display support.
+# This allows your app to draw behind system bars for an immersive UI.
+# Note: Only works with ReactActivity and should not be used with custom Activity.
+edgeToEdgeEnabled=true
+
+# Opt out of built-in kotlin and new DSL behavior that ships with AGP 9.
+# Starting from AGP 10.x these opt outs will be removed.
+android.builtInKotlin=false
+android.newDsl=false
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\android\app\proguard-rules.pro =====
+# Add project specific ProGuard rules here.
+# By default, the flags in this file are appended to flags specified
+# in /usr/local/Cellar/android-sdk/24.3.3/tools/proguard/proguard-android.txt
+# You can edit the include path and order by changing the proguardFiles
+# directive in build.gradle.
+#
+# For more details, see
+#   http://developer.android.com/guide/developing/tools/proguard.html
+
+# Add any project specific keep options here:
+
+# SQLite Storage
+-keep class org.pgsqlite.** { *; }
+-keep class io.liteglue.** { *; }
+
+# React Native Keychain
+-keep class com.oblador.keychain.** { *; }
+
+# React Native Config
+-keep class com.facebook.react.BuildConfig { *; }
+-keep class **.BuildConfig { *; }
+
+# Sentry Stacktrace Readability
+-keepattributes LineNumberTable,SourceFile
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\android\app\src\main\AndroidManifest.xml =====
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+      android:name=".MainApplication"
+      android:label="@string/app_name"
+      android:icon="@mipmap/ic_launcher"
+      android:roundIcon="@mipmap/ic_launcher_round"
+      android:allowBackup="false"
+      android:theme="@style/AppTheme"
+      android:usesCleartextTraffic="true"
+      android:supportsRtl="true">
+      <activity
+        android:name=".MainActivity"
+        android:label="@string/app_name"
+        android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+        android:launchMode="singleTask"
+        android:windowSoftInputMode="adjustResize"
+        android:exported="true">
+        <intent-filter>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent-filter>
+      </activity>
+    </application>
+</manifest>
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\components\UI.js =====
+import React from 'react';
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  ActivityIndicator,
+  StyleSheet,
+} from 'react-native';
+import { COLORS, RADIUS } from '../theme/tokens';
+
+const s = StyleSheet.create({
+  field: { marginBottom: 16 },
+  label: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    fontWeight: '600',
+    marginBottom: 8,
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 14,
+    color: COLORS.textPrimary,
+    backgroundColor: COLORS.bg,
+  },
+  button: {
+    backgroundColor: COLORS.heroBg,
+    paddingVertical: 15,
+    paddingHorizontal: 18,
+    borderRadius: RADIUS.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 8,
+  },
+  secondary: {
+    backgroundColor: COLORS.accentSoft,
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+  },
+  disabled: {
+    opacity: 0.7,
+  },
+  buttonText: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  secondaryText: {
+    color: COLORS.successText,
+  },
+});
+
+export function Field({ label, style, ...props }) {
+  return (
+    <View style={s.field}>
+      <Text style={s.label}>{label}</Text>
+      <TextInput
+        placeholderTextColor={COLORS.textMuted}
+        style={[s.input, style]}
+        {...props}
+      />
+    </View>
+  );
+}
+
+export function Button({ title, onPress, loading, secondary, style }) {
+  return (
+    <TouchableOpacity
+      disabled={loading}
+      activeOpacity={0.8}
+      onPress={onPress}
+      style={[
+        s.button,
+        secondary && s.secondary,
+        loading && s.disabled,
+        style,
+      ]}
+    >
+      {loading ? (
+        <ActivityIndicator color={secondary ? COLORS.accentDark : '#FFFFFF'} />
+      ) : (
+        <Text style={[s.buttonText, secondary && s.secondaryText]}>
+          {title}
+        </Text>
+      )}
+    </TouchableOpacity>
+  );
+}
+
+export const styles = s;
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\core\api\apiClient.js =====
+import axios from 'axios';
+import { API_BASE_URL } from '../../config';
+import { getSession, saveToken, clearToken } from '../../services/session';
+
+const NORMALIZED_BASE_URL = String(API_BASE_URL || '').replace(/\/+$/, '');
+const REFRESH_ENDPOINT = '/api/Auth/Refresh';
+const AUTH_PUBLIC_ROUTES = ['api/Auth/Login', 'api/Auth/Register', 'api/Auth/Refresh'];
+
+let sessionExpiredCallback = null;
+
+export function setSessionExpiredHandler(callback) {
+  sessionExpiredCallback = callback;
+}
+
+const apiClient = axios.create({
+  baseURL: NORMALIZED_BASE_URL,
+  timeout: 20000,
+  headers: {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  },
+});
+
+/* =========================================================
+   REQUEST INTERCEPTOR — Attach JWT only in online mode
+========================================================= */
+
+apiClient.interceptors.request.use(
+  async config => {
+    const session = await getSession();
+    if (session.mode === 'online' && session.accessToken) {
+      config.headers.Authorization = `Bearer ${session.accessToken}`;
+    }
+    return config;
+  },
+  error => Promise.reject(error),
+);
+
+/* =========================================================
+   RESPONSE INTERCEPTOR — Safe 401 Refresh & Session Expiry
+========================================================= */
+
+let isRefreshing = false;
+let failedQueue = [];
+
+const flushQueue = (error, newToken = null) => {
+  failedQueue.forEach(({ resolve, reject }) => {
+    if (error) reject(error);
+    else resolve(newToken);
+  });
+  failedQueue = [];
+};
+
+const isPublicAuthRequest = url => {
+  const normalized = String(url || '').toLowerCase();
+  return AUTH_PUBLIC_ROUTES.some(route =>
+    normalized.includes(route.toLowerCase()),
+  );
+};
+
+apiClient.interceptors.response.use(
+  response => response,
+  async error => {
+    const originalRequest = error.config;
+
+    if (
+      !error.response ||
+      error.response.status !== 401 ||
+      !originalRequest ||
+      originalRequest._retry ||
+      isPublicAuthRequest(originalRequest.url)
+    ) {
+      return Promise.reject(error);
+    }
+
+    const session = await getSession();
+    if (session.mode !== 'online') {
+      return Promise.reject(error);
+    }
+
+    if (isRefreshing) {
+      return new Promise((resolve, reject) => {
+        failedQueue.push({ resolve, reject });
+      }).then(newToken => {
+        originalRequest.headers.Authorization = `Bearer ${newToken}`;
+        return apiClient(originalRequest);
+      });
+    }
+
+    originalRequest._retry = true;
+    isRefreshing = true;
+
+    try {
+      if (!session.refreshToken) {
+        throw new Error('Session expired. Please login again.');
+      }
+
+      const res = await axios.post(
+        `${NORMALIZED_BASE_URL}${REFRESH_ENDPOINT}`,
+        { refreshToken: session.refreshToken },
+        { timeout: 10000 },
+      );
+
+      const newAccessToken = res.data?.accessToken || res.data?.token;
+      const newRefreshToken = res.data?.refreshToken || session.refreshToken;
+
+      if (!newAccessToken) {
+        throw new Error('Invalid refresh response');
+      }
+
+      await saveToken(newAccessToken, newRefreshToken);
+      flushQueue(null, newAccessToken);
+
+      originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+      return apiClient(originalRequest);
+    } catch (refreshError) {
+      flushQueue(refreshError, null);
+      await clearToken();
+      sessionExpiredCallback?.();
+      return Promise.reject(refreshError);
+    } finally {
+      isRefreshing = false;
+    }
+  },
+);
+
+export function getErrorMessage(
+  error,
+  fallback = 'Something went wrong. Please try again.',
+) {
+  if (!error) return fallback;
+
+  if (error.code === 'ECONNABORTED') {
+    return 'Request timed out. Please check your internet connection.';
+  }
+
+  if (!error.response) {
+    return error.message || 'No internet connection. Your data is safely saved offline.';
+  }
+
+  const data = error.response.data;
+  if (typeof data === 'string' && data.trim()) return data;
+  if (data?.message) return String(data.message);
+  if (data?.title) return String(data.title);
+  if (data?.error) return String(data.error);
+
+  if (error.response.status >= 500) {
+    return 'Server is temporarily unavailable. Please retry in a moment.';
+  }
+
+  return fallback;
+}
+
+export default apiClient;
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\core\components\ErrorBoundary.js =====
+import React from 'react';
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  StatusBar,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { COLORS, RADIUS } from '../../theme/tokens';
+import { captureError } from '../monitoring/sentry';
+
+export default class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Unexpected rendering error',
+    };
+  }
+
+ componentDidCatch(error, errorInfo) {
+  captureError(error, {
+    source: 'ErrorBoundary',
+    componentStack: errorInfo?.componentStack,
+  });
+  this.props.onError?.(error, errorInfo);
+}
+
+  handleReset = () => {
+    this.setState({ hasError: false, errorMessage: '' });
+    this.props.onReset?.();
+  };
+
+  render() {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+
+    return (
+      <SafeAreaView style={styles.safeArea}>
+        <StatusBar backgroundColor={COLORS.bg} barStyle="dark-content" />
+        <View style={styles.container}>
+          <View style={styles.iconCircle}>
+            <Text style={styles.iconText}>!</Text>
+          </View>
+
+          <Text style={styles.title}>Something went wrong</Text>
+          <Text style={styles.subtitle}>
+            Your locally saved expenses are completely safe. Tap below to reload
+            the screen.
+          </Text>
+
+          {__DEV__ && this.state.errorMessage ? (
+            <View style={styles.debugBox}>
+              <Text style={styles.debugText} numberOfLines={4}>
+                {this.state.errorMessage}
+              </Text>
+            </View>
+          ) : null}
+
+          <TouchableOpacity
+            style={styles.button}
+            activeOpacity={0.8}
+            onPress={this.handleReset}
+          >
+            <Text style={styles.buttonText}>Reload App</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
+}
+
+const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  container: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 28,
+  },
+  iconCircle: {
+    width: 60,
+    height: 60,
+    borderRadius: 18,
+    backgroundColor: COLORS.dangerBg,
+    borderWidth: 1,
+    borderColor: COLORS.dangerBorder,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 18,
+  },
+  iconText: {
+    fontSize: 28,
+    fontWeight: '800',
+    color: COLORS.dangerText,
+  },
+  title: {
+    fontSize: 20,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+    marginBottom: 8,
+    textAlign: 'center',
+  },
+  subtitle: {
+    fontSize: 14,
+    color: COLORS.textSecondary,
+    textAlign: 'center',
+    lineHeight: 21,
+    marginBottom: 24,
+  },
+  debugBox: {
+    width: '100%',
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.md,
+    padding: 12,
+    marginBottom: 20,
+  },
+  debugText: {
+    fontSize: 12,
+    color: COLORS.dangerText,
+    fontFamily: 'monospace',
+  },
+  button: {
+    backgroundColor: COLORS.heroBg,
+    paddingHorizontal: 28,
+    paddingVertical: 14,
+    borderRadius: RADIUS.md,
+  },
+  buttonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+});
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\core\monitoring\sentry.js =====
+import * as Sentry from '@sentry/react-native';
+import { APP_ENV, IS_PROD, SENTRY_DSN } from '../../config';
+
+let initialized = false;
+
+export function initMonitoring() {
+  if (initialized || !SENTRY_DSN) return;
+
+  Sentry.init({
+    dsn: SENTRY_DSN,
+    environment: APP_ENV,
+    enabled: IS_PROD, // Dev mode mein noise avoid karne ke liye
+    tracesSampleRate: IS_PROD ? 0.2 : 1.0,
+    enableAutoSessionTracking: true,
+    attachStacktrace: true,
+    beforeSend(event) {
+      // Sensitive headers ya tokens kabhi Sentry par na bhejein
+      if (event.request?.headers) {
+        delete event.request.headers.Authorization;
+        delete event.request.headers.authorization;
+      }
+      return event;
+    },
+  });
+
+  initialized = true;
+}
+
+export function captureError(error, context = {}) {
+  if (!error) return;
+  if (__DEV__) {
+    console.error('[Monitoring]', error, context);
+  }
+  if (!initialized) return;
+
+  Sentry.withScope(scope => {
+    if (context && typeof context === 'object') {
+      Object.entries(context).forEach(([key, value]) => {
+        scope.setExtra(key, value);
+      });
+    }
+    Sentry.captureException(error);
+  });
+}
+
+export function setMonitoringUser(user) {
+  if (!initialized) return;
+  if (!user) {
+    Sentry.setUser(null);
+    return;
+  }
+  Sentry.setUser({
+    id: String(user.id || user.serverId || ''),
+    email: user.email || undefined,
+  });
+}
+
+export function wrapRootApp(AppComponent) {
+  return SENTRY_DSN ? Sentry.wrap(AppComponent) : AppComponent;
+}
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\core\security\tokenStorage.js =====
+import * as Keychain from 'react-native-keychain';
+
+const SERVICE_NAME = 'com.smartexpensetracker.auth';
+
+export async function saveTokens({ accessToken, refreshToken = null }) {
+  const payload = JSON.stringify({
+    accessToken: accessToken || null,
+    refreshToken: refreshToken || null,
+  });
+
+  await Keychain.setGenericPassword('auth_session', payload, {
+    service: SERVICE_NAME,
+    accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+  });
+}
+
+export async function getTokens() {
+  try {
+    const creds = await Keychain.getGenericPassword({ service: SERVICE_NAME });
+    if (!creds || !creds.password) {
+      return { accessToken: null, refreshToken: null };
+    }
+    const parsed = JSON.parse(creds.password);
+    return {
+      accessToken: parsed.accessToken || null,
+      refreshToken: parsed.refreshToken || null,
+    };
+  } catch {
+    return { accessToken: null, refreshToken: null };
+  }
+}
+
+export async function getAccessToken() {
+  const { accessToken } = await getTokens();
+  return accessToken;
+}
+
+export async function clearTokens() {
+  try {
+    await Keychain.resetGenericPassword({ service: SERVICE_NAME });
+  } catch {
+    // Ignore if already cleared
+  }
+}
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\db\database.js =====
+import SQLite from 'react-native-sqlite-storage';
+
+SQLite.enablePromise(true);
+
+const DB_NAME = 'smart_expense_tracker.db';
+
+let dbInstance = null;
+let dbInitPromise = null;
+
+export function rowsToArray(resultSet) {
+  const list = [];
+  if (!resultSet?.rows) return list;
+  for (let i = 0; i < resultSet.rows.length; i += 1) {
+    list.push(resultSet.rows.item(i));
+  }
+  return list;
+}
+
+async function getSchemaVersion(db) {
+  const [res] = await db.executeSql('PRAGMA user_version;');
+  return res.rows.length > 0 ? Number(res.rows.item(0).user_version || 0) : 0;
+}
+
+async function setSchemaVersion(db, version) {
+  await db.executeSql(`PRAGMA user_version = ${Number(version)};`);
+}
+
+async function columnExists(db, tableName, columnName) {
+  const [res] = await db.executeSql(`PRAGMA table_info(${tableName});`);
+  for (let i = 0; i < res.rows.length; i += 1) {
+    if (res.rows.item(i).name === columnName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function runMigrations(db) {
+  await db.executeSql('PRAGMA journal_mode = WAL;');
+  await db.executeSql('PRAGMA foreign_keys = ON;');
+
+  const currentVersion = await getSchemaVersion(db);
+
+  // Version 1: Base tables
+  if (currentVersion < 1) {
+    await db.executeSql(`
+      CREATE TABLE IF NOT EXISTS expenses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        localId TEXT UNIQUE,
+        serverId TEXT,
+        title TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'Other',
+        amount REAL NOT NULL DEFAULT 0,
+        expenseDate TEXT NOT NULL,
+        notes TEXT DEFAULT '',
+        imagePath TEXT,
+        syncStatus TEXT NOT NULL DEFAULT 'PENDING',
+        isDeleted INTEGER NOT NULL DEFAULT 0,
+        retryCount INTEGER NOT NULL DEFAULT 0,
+        lastSyncError TEXT DEFAULT '',
+        createdAt TEXT NOT NULL,
+        updatedAt TEXT NOT NULL
+      );
+    `);
+
+    await db.executeSql(`
+      CREATE TABLE IF NOT EXISTS user_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        name TEXT DEFAULT '',
+        email TEXT DEFAULT '',
+        phone TEXT DEFAULT '',
+        dob TEXT DEFAULT '',
+        address TEXT DEFAULT '',
+        gender TEXT DEFAULT '',
+        imageUri TEXT,
+        updatedAt TEXT NOT NULL
+      );
+    `);
+
+    await setSchemaVersion(db, 1);
+  }
+
+  // Version 2: Safe column upgrade + indexes
+  if (currentVersion < 2) {
+    const missingColumns = [
+      ['localId', 'TEXT'],
+      ['serverId', 'TEXT'],
+      ['notes', "TEXT DEFAULT ''"],
+      ['imagePath', 'TEXT'],
+      ['isDeleted', 'INTEGER NOT NULL DEFAULT 0'],
+      ['retryCount', 'INTEGER NOT NULL DEFAULT 0'],
+      ['lastSyncError', "TEXT DEFAULT ''"],
+      ['createdAt', "TEXT DEFAULT ''"],
+      ['updatedAt', "TEXT DEFAULT ''"],
+    ];
+
+    for (const [col, definition] of missingColumns) {
+      const exists = await columnExists(db, 'expenses', col);
+      if (!exists) {
+        await db.executeSql(
+          `ALTER TABLE expenses ADD COLUMN ${col} ${definition};`,
+        );
+      }
+    }
+
+    await db.executeSql(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_local_id ON expenses(localId);',
+    );
+    await db.executeSql(
+      'CREATE INDEX IF NOT EXISTS idx_expenses_sync_status ON expenses(syncStatus, isDeleted);',
+    );
+    await db.executeSql(
+      'CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expenseDate DESC);',
+    );
+
+    await setSchemaVersion(db, 2);
+  }
+
+  // Version 3: Add localUsers table + ensure imagePath exists for v2 devices
+  if (currentVersion < 3) {
+    if (!(await columnExists(db, 'expenses', 'imagePath'))) {
+      await db.executeSql('ALTER TABLE expenses ADD COLUMN imagePath TEXT;');
+    }
+
+    await db.executeSql(`
+      CREATE TABLE IF NOT EXISTS localUsers (
+        localId INTEGER PRIMARY KEY AUTOINCREMENT,
+        serverId INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        passwordHash TEXT,
+        syncStatus TEXT NOT NULL DEFAULT 'PENDING_SYNC',
+        syncError TEXT,
+        createdAt TEXT NOT NULL,
+        lastSyncAt TEXT,
+        isActive INTEGER NOT NULL DEFAULT 1
+      );
+    `);
+
+    await db.executeSql(
+      'CREATE INDEX IF NOT EXISTS idx_local_users_sync ON localUsers(syncStatus);',
+    );
+
+    await setSchemaVersion(db, 3);
+  }
+}
+
+export async function getDB() {
+  if (dbInstance) return dbInstance;
+
+  if (!dbInitPromise) {
+    dbInitPromise = (async () => {
+      try {
+        const db = await SQLite.openDatabase({
+          name: DB_NAME,
+          location: 'default',
+        });
+        await runMigrations(db);
+        dbInstance = db;
+        return dbInstance;
+      } catch (error) {
+        dbInitPromise = null;
+        throw error;
+      }
+    })();
+  }
+
+  return dbInitPromise;
+}
+
+export async function closeDB() {
+  if (dbInstance) {
+    await dbInstance.close();
+    dbInstance = null;
+    dbInitPromise = null;
+  }
+}
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\db\expenseStore.js =====
+import { getDB, rowsToArray } from './database';
+
+export function generateLocalId() {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, char => {
+    const rand = (Math.random() * 16) | 0;
+    const val = char === 'x' ? rand : (rand & 0x3) | 0x8;
+    return val.toString(16);
+  });
+}
+
+function mapExpenseRow(row) {
+  return {
+    id: row.id,
+    localId: row.localId,
+    serverId: row.serverId || null,
+    title: row.title || '',
+    category: row.category || 'Other',
+    amount: Number(row.amount || 0),
+    expenseDate: row.expenseDate,
+    date: row.expenseDate,
+    notes: row.notes || '',
+    imagePath: row.imagePath || null,
+    syncStatus: row.syncStatus || 'PENDING',
+    isDeleted: Boolean(row.isDeleted),
+    retryCount: Number(row.retryCount || 0),
+    lastSyncError: row.lastSyncError || '',
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+export async function listExpenses({
+  category = null,
+  syncStatus = null,
+  search = '',
+  limit = null,
+  offset = 0,
+} = {}) {
+  const db = await getDB();
+  const clauses = ['isDeleted = 0'];
+  const params = [];
+
+  if (category && category !== 'All') {
+    clauses.push('category = ?');
+    params.push(category);
+  }
+
+  if (syncStatus && syncStatus !== 'ALL') {
+    clauses.push('syncStatus = ?');
+    params.push(syncStatus);
+  }
+
+  if (search && search.trim()) {
+    clauses.push('(title LIKE ? OR category LIKE ? OR notes LIKE ?)');
+    const pattern = `%${search.trim()}%`;
+    params.push(pattern, pattern, pattern);
+  }
+
+  let sql = `
+    SELECT * FROM expenses
+    WHERE ${clauses.join(' AND ')}
+    ORDER BY expenseDate DESC, id DESC
+  `;
+
+  if (Number.isInteger(limit) && limit > 0) {
+    sql += ' LIMIT ? OFFSET ?';
+    params.push(limit, Math.max(0, Number(offset || 0)));
+  }
+
+  const [res] = await db.executeSql(sql, params);
+  return rowsToArray(res).map(mapExpenseRow);
+}
+
+export async function getExpenseById(idOrLocalId) {
+  const db = await getDB();
+  const [res] = await db.executeSql(
+    'SELECT * FROM expenses WHERE id = ? OR localId = ? LIMIT 1;',
+    [idOrLocalId, String(idOrLocalId)],
+  );
+  if (res.rows.length === 0) return null;
+  return mapExpenseRow(res.rows.item(0));
+}
+
+// Backward-compatible alias for ExpenseFormScreen
+export const getExpense = getExpenseById;
+
+export async function addExpense({
+  title,
+  category = 'Other',
+  amount,
+  expenseDate,
+  date,
+  notes = '',
+  imagePath = null,
+}) {
+  const db = await getDB();
+  const now = new Date().toISOString();
+  const localId = generateLocalId();
+  const finalDate = expenseDate || date || now.slice(0, 10);
+  const numericAmount = Number(amount || 0);
+
+  const [res] = await db.executeSql(
+    `
+    INSERT INTO expenses (
+      localId, title, category, amount, expenseDate, notes, imagePath,
+      syncStatus, isDeleted, retryCount, createdAt, updatedAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, ?, ?);
+    `,
+    [
+      localId,
+      String(title || category).trim(),
+      String(category || 'Other').trim(),
+      numericAmount,
+      String(finalDate),
+      String(notes || '').trim(),
+      imagePath || null,
+      now,
+      now,
+    ],
+  );
+
+  return getExpenseById(res.insertId || localId);
+}
+
+export async function updateExpense(idOrLocalId, updates = {}) {
+  const existing = await getExpenseById(idOrLocalId);
+  if (!existing) {
+    throw new Error('Expense record not found.');
+  }
+
+  const db = await getDB();
+  const now = new Date().toISOString();
+
+  const nextTitle =
+    updates.title !== undefined ? String(updates.title).trim() : existing.title;
+  const nextCategory =
+    updates.category !== undefined
+      ? String(updates.category).trim()
+      : existing.category;
+  const nextAmount =
+    updates.amount !== undefined ? Number(updates.amount) : existing.amount;
+  const nextDate = updates.expenseDate || updates.date || existing.expenseDate;
+  const nextNotes =
+    updates.notes !== undefined ? String(updates.notes).trim() : existing.notes;
+  const nextImagePath =
+    updates.imagePath !== undefined ? updates.imagePath : existing.imagePath;
+
+  await db.executeSql(
+    `
+    UPDATE expenses
+    SET title = ?, category = ?, amount = ?, expenseDate = ?, notes = ?,
+        imagePath = ?, syncStatus = 'PENDING', retryCount = 0, lastSyncError = '', updatedAt = ?
+    WHERE id = ?;
+    `,
+    [
+      nextTitle,
+      nextCategory,
+      nextAmount,
+      String(nextDate),
+      nextNotes,
+      nextImagePath || null,
+      now,
+      existing.id,
+    ],
+  );
+
+  return getExpenseById(existing.id);
+}
+
+export async function deleteExpense(idOrLocalId) {
+  const existing = await getExpenseById(idOrLocalId);
+  if (!existing) return false;
+
+  const db = await getDB();
+
+  if (!existing.serverId && existing.syncStatus !== 'SYNCED') {
+    await db.executeSql('DELETE FROM expenses WHERE id = ?;', [existing.id]);
+    return true;
+  }
+
+  const now = new Date().toISOString();
+  await db.executeSql(
+    `
+    UPDATE expenses
+    SET isDeleted = 1, syncStatus = 'PENDING', updatedAt = ?
+    WHERE id = ?;
+    `,
+    [now, existing.id],
+  );
+  return true;
+}
+
+export async function getPendingSyncExpenses(maxRetries = 5) {
+  const db = await getDB();
+
+  const [missingRes] = await db.executeSql(
+    "SELECT id FROM expenses WHERE localId IS NULL OR localId = '';",
+  );
+  const missingRows = rowsToArray(missingRes);
+  if (missingRows.length > 0) {
+    await db.transaction(tx => {
+      missingRows.forEach(r => {
+        tx.executeSql('UPDATE expenses SET localId = ? WHERE id = ?;', [
+          generateLocalId(),
+          r.id,
+        ]);
+      });
+    });
+  }
+
+  const [res] = await db.executeSql(
+    `
+    SELECT * FROM expenses
+    WHERE syncStatus != 'SYNCED' AND retryCount < ?
+    ORDER BY updatedAt ASC, id ASC;
+    `,
+    [maxRetries],
+  );
+  return rowsToArray(res).map(mapExpenseRow);
+}
+
+export async function applySyncResults(results = []) {
+  if (!results.length) return;
+  const db = await getDB();
+  const now = new Date().toISOString();
+
+  await db.transaction(tx => {
+    results.forEach(item => {
+      if (item.deleted) {
+        tx.executeSql('DELETE FROM expenses WHERE localId = ?;', [item.localId]);
+      } else {
+        tx.executeSql(
+          `
+          UPDATE expenses
+          SET serverId = COALESCE(?, serverId),
+              syncStatus = 'SYNCED',
+              retryCount = 0,
+              lastSyncError = '',
+              updatedAt = ?
+          WHERE localId = ?;
+          `,
+          [item.serverId || null, now, item.localId],
+        );
+      }
+    });
+  });
+}
+
+export async function markSyncFailed(localId, errorMessage = '') {
+  const db = await getDB();
+  const now = new Date().toISOString();
+  await db.executeSql(
+    `
+    UPDATE expenses
+    SET retryCount = retryCount + 1,
+        lastSyncError = ?,
+        updatedAt = ?
+    WHERE localId = ?;
+    `,
+    [String(errorMessage || 'Sync failed').slice(0, 250), now, localId],
+  );
+}
+
+export async function mergeServerExpenses(serverItems = []) {
+  if (!Array.isArray(serverItems) || serverItems.length === 0) return;
+  const db = await getDB();
+  const now = new Date().toISOString();
+
+  await db.transaction(tx => {
+    serverItems.forEach(item => {
+      const localId = item.localId || `srv_${item.id || item._id}`;
+      const serverId = String(item.id || item._id || '');
+      const expenseDate = item.expenseDate || item.date || now.slice(0, 10);
+
+      tx.executeSql(
+        `
+        INSERT INTO expenses (
+          localId, serverId, title, category, amount, expenseDate, notes, imagePath,
+          syncStatus, isDeleted, retryCount, createdAt, updatedAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SYNCED', 0, 0, ?, ?)
+        ON CONFLICT(localId) DO UPDATE SET
+          serverId = excluded.serverId,
+          title = excluded.title,
+          category = excluded.category,
+          amount = excluded.amount,
+          expenseDate = excluded.expenseDate,
+          notes = excluded.notes,
+          syncStatus = 'SYNCED',
+          isDeleted = 0,
+          updatedAt = excluded.updatedAt
+        WHERE expenses.syncStatus = 'SYNCED';
+        `,
+        [
+          localId,
+          serverId,
+          String(item.title || item.category || 'Expense'),
+          String(item.category || 'Other'),
+          Number(item.amount || 0),
+          String(expenseDate),
+          String(item.notes || ''),
+          item.imagePath || null,
+          item.createdAt || now,
+          item.updatedAt || now,
+        ],
+      );
+    });
+  });
+}
+
+export async function saveProfile(profile) {
+  const db = await getDB();
+  const now = new Date().toISOString();
+
+  await db.executeSql(
+    `
+    INSERT INTO user_profile (
+      id, name, email, phone, dob, address, gender, imageUri, updatedAt
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      email = excluded.email,
+      phone = excluded.phone,
+      dob = excluded.dob,
+      address = excluded.address,
+      gender = excluded.gender,
+      imageUri = excluded.imageUri,
+      updatedAt = excluded.updatedAt;
+    `,
+    [
+      profile.name || '',
+      profile.email || '',
+      profile.phone || '',
+      profile.dob || '',
+      profile.address || '',
+      profile.gender || '',
+      profile.imageUri || null,
+      now,
+    ],
+  );
+}
+
+export async function loadProfile() {
+  const db = await getDB();
+  const [res] = await db.executeSql(
+    'SELECT * FROM user_profile WHERE id = 1 LIMIT 1;',
+  );
+  if (res.rows.length === 0) return null;
+  return res.rows.item(0);
+}
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\db\userStore.js =====
+import {getDB, rowsToArray} from './database';
+
+export async function getLocalUserByEmail(email) {
+  const db = await getDB();
+  const [r] = await db.executeSql('SELECT * FROM localUsers WHERE email=? COLLATE NOCASE LIMIT 1', [email.trim().toLowerCase()]);
+  return r.rows.length ? r.rows.item(0) : null;
+}
+
+export async function saveLocalUser(user) {
+  const db = await getDB();
+  await db.executeSql(`INSERT INTO localUsers
+    (serverId,name,email,passwordHash,syncStatus,createdAt,lastSyncAt,isActive)
+    VALUES (?,?,?,?,?,?,?,1)
+    ON CONFLICT(email) DO UPDATE SET
+      name=excluded.name,
+      passwordHash=excluded.passwordHash,
+      syncStatus=excluded.syncStatus,
+      serverId=CASE WHEN excluded.serverId>0 THEN excluded.serverId ELSE localUsers.serverId END,
+      lastSyncAt=excluded.lastSyncAt`,
+    [user.serverId || 0, user.name, user.email.trim().toLowerCase(), user.passwordHash || null,
+      user.syncStatus || 'PENDING_SYNC', user.createdAt || new Date().toISOString(), user.lastSyncAt || null]);
+  return getLocalUserByEmail(user.email);
+}
+
+export async function markLocalUserSynced(email, serverId) {
+  const db = await getDB();
+  await db.executeSql(`UPDATE localUsers SET serverId=?,syncStatus='SYNCED',lastSyncAt=? WHERE email=? COLLATE NOCASE`,
+    [Number(serverId || 0), new Date().toISOString(), email.trim().toLowerCase()]);
+}
+
+export async function pendingLocalUsers() {
+  const db = await getDB();
+  const [r] = await db.executeSql("SELECT * FROM localUsers WHERE syncStatus='PENDING_SYNC' ORDER BY localId ASC");
+  return rowsToArray(r);
+}
+
+export async function updateLocalUserSyncStatus(email, status, message = null) {
+  const db = await getDB();
+  await db.executeSql('UPDATE localUsers SET syncStatus=?,syncError=? WHERE email=? COLLATE NOCASE',
+    [status, message, email.trim().toLowerCase()]);
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\screens\DashboardScreen.js =====
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  View,
+  Text,
+  ScrollView,
+  TouchableOpacity,
+  StyleSheet,
+  Alert,
+  StatusBar,
+  RefreshControl,
+  ActivityIndicator,
+  Platform,
+} from 'react-native';
+import { COLORS } from '../theme/tokens';
+import { useFocusEffect } from '@react-navigation/native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { listExpenses } from '../db/expenseStore';
+import { Button } from '../components/UI';
+import { syncExpenses } from '../services/sync';
+import { logout } from '../services/auth';
+import { getErrorMessage } from '../services/api';
+
+/* =========================================================
+   DESIGN TOKENS
+========================================================= */
+
+
+const CATEGORY_META = {
+  Food: { code: 'FD', bg: '#FFF7ED', text: '#C2410C' },
+  Travel: { code: 'TR', bg: '#EFF6FF', text: '#1D4ED8' },
+  Shopping: { code: 'SH', bg: '#FAF5FF', text: '#7E22CE' },
+  Bills: { code: 'BL', bg: '#F1F5F9', text: '#334155' },
+  Health: { code: 'HL', bg: '#FFF1F2', text: '#BE123C' },
+  Education: { code: 'ED', bg: '#EEF2FF', text: '#4338CA' },
+  Entertainment: { code: 'EN', bg: '#FDF2F8', text: '#BE185D' },
+  Other: { code: 'OT', bg: '#ECFDF5', text: '#047857' },
+};
+
+/* =========================================================
+   HELPERS
+========================================================= */
+
+const getSafeTimestamp = value => {
+  if (!value) return 0;
+  const ts = new Date(value).getTime();
+  return Number.isNaN(ts) ? 0 : ts;
+};
+
+const formatDate = dateValue => {
+  if (!dateValue) return '';
+  try {
+    const date = new Date(dateValue);
+    if (Number.isNaN(date.getTime())) {
+      return String(dateValue);
+    }
+    return date.toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return String(dateValue);
+  }
+};
+
+const formatCurrencyParts = amount => {
+  const safe = Number(amount || 0);
+  const formatted = safe.toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const [whole, decimal] = formatted.split('.');
+  return {
+    whole: whole || '0',
+    decimal: decimal || '00',
+  };
+};
+
+/* =========================================================
+   SUB-COMPONENTS
+========================================================= */
+
+const SectionHeader = ({ title, action, onPress }) => (
+  <View style={styles.sectionHeader}>
+    <Text style={styles.sectionTitle}>{title}</Text>
+    {action ? (
+      <TouchableOpacity
+        onPress={onPress}
+        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+      >
+        <Text style={styles.sectionAction}>{action}</Text>
+      </TouchableOpacity>
+    ) : null}
+  </View>
+);
+
+const QuickAction = ({
+  symbol,
+  title,
+  subtitle,
+  onPress,
+  primary = false,
+  loading = false,
+}) => (
+  <TouchableOpacity
+    style={[styles.actionCard, primary && styles.actionCardPrimary]}
+    activeOpacity={0.75}
+    onPress={onPress}
+    disabled={loading}
+  >
+    <View
+      style={[
+        styles.actionIconBox,
+        primary && styles.actionIconBoxPrimary,
+      ]}
+    >
+      {loading ? (
+        <ActivityIndicator
+          size="small"
+          color={primary ? '#FFFFFF' : COLORS.accentDark}
+        />
+      ) : (
+        <Text
+          style={[
+            styles.actionSymbol,
+            primary && styles.actionSymbolPrimary,
+          ]}
+        >
+          {symbol}
+        </Text>
+      )}
+    </View>
+
+    <Text
+      style={[styles.actionTitle, primary && styles.actionTitlePrimary]}
+      numberOfLines={1}
+    >
+      {title}
+    </Text>
+    <Text
+      style={[
+        styles.actionSubtitle,
+        primary && styles.actionSubtitlePrimary,
+      ]}
+      numberOfLines={1}
+    >
+      {subtitle}
+    </Text>
+  </TouchableOpacity>
+);
+
+const ExpenseRow = ({ expense }) => {
+  const category = expense.category || 'Other';
+  const meta = CATEGORY_META[category] || CATEGORY_META.Other;
+  const isSynced = expense.syncStatus === 'SYNCED';
+  const dateText = formatDate(expense.expenseDate || expense.date);
+
+  return (
+    <View style={styles.expenseRow}>
+      <View style={[styles.categoryBadge, { backgroundColor: meta.bg }]}>
+        <Text style={[styles.categoryCode, { color: meta.text }]}>
+          {meta.code}
+        </Text>
+      </View>
+
+      <View style={styles.expenseDetails}>
+        <Text style={styles.expenseTitle} numberOfLines={1}>
+          {expense.title || category}
+        </Text>
+        <Text style={styles.expenseMeta} numberOfLines={1}>
+          {category}
+          {dateText ? `  •  ${dateText}` : ''}
+        </Text>
+      </View>
+
+      <View style={styles.expenseRight}>
+        <Text style={styles.expenseAmount}>
+          -₹
+          {Number(expense.amount || 0).toLocaleString('en-IN', {
+            maximumFractionDigits: 2,
+          })}
+        </Text>
+
+        <View
+          style={[
+            styles.statusPill,
+            {
+              backgroundColor: isSynced
+                ? COLORS.successBg
+                : COLORS.warningBg,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.statusDot,
+              {
+                backgroundColor: isSynced
+                  ? COLORS.successDot
+                  : COLORS.warningDot,
+              },
+            ]}
+          />
+          <Text
+            style={[
+              styles.statusPillText,
+              {
+                color: isSynced
+                  ? COLORS.successText
+                  : COLORS.warningText,
+              },
+            ]}
+          >
+            {isSynced ? 'Synced' : 'Pending'}
+          </Text>
+        </View>
+      </View>
+    </View>
+  );
+};
+
+/* =========================================================
+   DASHBOARD SCREEN
+========================================================= */
+
+export default function DashboardScreen({
+  navigation,
+  refreshKey,
+  onLogout,
+  onChanged,
+}) {
+  const [items, setItems] = useState([]);
+  const [syncing, setSyncing] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const load = useCallback(async ({ isRefresh = false } = {}) => {
+    try {
+      if (isRefresh) {
+        setRefreshing(true);
+      }
+      const data = await listExpenses();
+      setItems(Array.isArray(data) ? data : []);
+    } catch (error) {
+      Alert.alert('Error', 'Unable to load expenses.');
+    } finally {
+      setInitialLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      load();
+    }, [load]),
+  );
+useEffect(() => {
+  if (refreshKey > 0) {
+    load();
+  }
+}, [refreshKey, load]);
+
+  // Financial & Sync Metrics
+  const total = useMemo(
+    () => items.reduce((sum, expense) => sum + Number(expense.amount || 0), 0),
+    [items],
+  );
+
+  const thisMonthTotal = useMemo(() => {
+    const now = new Date();
+    const month = now.getMonth();
+    const year = now.getFullYear();
+
+    return items.reduce((sum, expense) => {
+      const ts = getSafeTimestamp(expense.expenseDate || expense.date);
+      if (!ts) return sum;
+      const d = new Date(ts);
+      if (d.getMonth() === month && d.getFullYear() === year) {
+        return sum + Number(expense.amount || 0);
+      }
+      return sum;
+    }, 0);
+  }, [items]);
+
+  const syncedCount = useMemo(
+    () => items.filter(expense => expense.syncStatus === 'SYNCED').length,
+    [items],
+  );
+
+  const pendingCount = items.length - syncedCount;
+
+  const syncPercent = useMemo(() => {
+    if (items.length === 0) return 100;
+    return Math.round((syncedCount / items.length) * 100);
+  }, [items.length, syncedCount]);
+
+  const recentExpenses = useMemo(() => {
+    return [...items]
+      .sort((a, b) => {
+        const dateA = getSafeTimestamp(a.expenseDate || a.date);
+        const dateB = getSafeTimestamp(b.expenseDate || b.date);
+        return dateB - dateA;
+      })
+      .slice(0, 3);
+  }, [items]);
+
+  const totalParts = useMemo(() => formatCurrencyParts(total), [total]);
+
+  const currentMonthLabel = useMemo(() => {
+    try {
+      return new Date().toLocaleDateString('en-IN', {
+        month: 'long',
+        year: 'numeric',
+      });
+    } catch {
+      return 'Overview';
+    }
+  }, []);
+
+  // Sync Expenses
+  const handleSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+
+    try {
+      const count = await syncExpenses();
+      await load();
+      await onChanged?.();
+
+      Alert.alert(
+        'Sync Complete',
+        `${count} expense(s) processed successfully.`,
+      );
+    } catch (error) {
+      Alert.alert(
+        'Sync Issue',
+        await getErrorMessage(error, 'Sync failed. Please retry.'),
+      );
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  // Logout
+  const handleLogout = () => {
+    Alert.alert('Sign Out', 'Are you sure you want to sign out?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Sign Out',
+        style: 'destructive',
+        onPress: async () => {
+          await logout();
+          onLogout();
+        },
+      },
+    ]);
+  };
+
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+      <StatusBar backgroundColor={COLORS.bg} barStyle="dark-content" />
+
+      <ScrollView
+        style={styles.container}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.contentContainer}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => load({ isRefresh: true })}
+            tintColor={COLORS.heroBg}
+            colors={[COLORS.accentDark]}
+          />
+        }
+      >
+        {/* TOP BAR */}
+        <View style={styles.header}>
+          <View>
+            <Text style={styles.headerEyebrow}>
+              {currentMonthLabel.toUpperCase()}
+            </Text>
+            <Text style={styles.headerTitle}>Expense Overview</Text>
+          </View>
+
+          <TouchableOpacity
+            style={styles.profileButton}
+            activeOpacity={0.75}
+            onPress={() => navigation.navigate('Profile')}
+          >
+            <Text style={styles.profileInitials}>PR</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* HERO BALANCE CARD */}
+        <View style={styles.heroCard}>
+          <View style={styles.heroGlow} pointerEvents="none" />
+
+          <View style={styles.heroTopRow}>
+            <Text style={styles.heroLabel}>TOTAL EXPENSES</Text>
+
+            <View
+              style={[
+                styles.heroStatusPill,
+                pendingCount > 0 && styles.heroStatusPillPending,
+              ]}
+            >
+              <View
+                style={[
+                  styles.heroStatusDot,
+                  {
+                    backgroundColor:
+                      pendingCount > 0 ? COLORS.warningDot : COLORS.accent,
+                  },
+                ]}
+              />
+              <Text style={styles.heroStatusText}>
+                {pendingCount > 0 ? `${pendingCount} Pending` : 'All Synced'}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.heroAmountRow}>
+            <Text style={styles.heroCurrency}>₹</Text>
+            <Text style={styles.heroAmountWhole} numberOfLines={1} adjustsFontSizeToFit>
+              {totalParts.whole}
+            </Text>
+            <Text style={styles.heroAmountDecimal}>.{totalParts.decimal}</Text>
+          </View>
+
+          <View style={styles.heroDivider} />
+
+          <View style={styles.heroMetricsRow}>
+            <View style={styles.heroMetricItem}>
+              <Text style={styles.heroMetricLabel}>This Month</Text>
+              <Text style={styles.heroMetricValue}>
+                ₹
+                {thisMonthTotal.toLocaleString('en-IN', {
+                  maximumFractionDigits: 0,
+                })}
+              </Text>
+            </View>
+
+            <View style={styles.heroVerticalDivider} />
+
+            <View style={styles.heroMetricItem}>
+              <Text style={styles.heroMetricLabel}>Transactions</Text>
+              <Text style={styles.heroMetricValue}>
+                {items.length} {items.length === 1 ? 'entry' : 'entries'}
+              </Text>
+            </View>
+          </View>
+        </View>
+
+        {/* QUICK ACTIONS */}
+        <SectionHeader title="Quick Actions" />
+
+        <View style={styles.quickActionsRow}>
+          <QuickAction
+            symbol="+"
+            title="Add Expense"
+            subtitle="New entry"
+            primary
+            onPress={() => navigation.navigate('ExpenseForm')}
+          />
+
+          <QuickAction
+            symbol="≡"
+            title="All Records"
+            subtitle="Full history"
+            onPress={() => navigation.navigate('ExpenseList')}
+          />
+
+          <QuickAction
+            symbol="↻"
+            title="Sync Now"
+            subtitle={pendingCount > 0 ? `${pendingCount} pending` : 'Up to date'}
+            loading={syncing}
+            onPress={handleSync}
+          />
+        </View>
+
+        {/* RECENT EXPENSES */}
+        <SectionHeader
+          title="Recent Activity"
+          action="View All"
+          onPress={() => navigation.navigate('ExpenseList')}
+        />
+
+        <View style={styles.card}>
+          {initialLoading ? (
+            <View style={styles.loadingState}>
+              <ActivityIndicator size="small" color={COLORS.accentDark} />
+              <Text style={styles.loadingText}>Loading local records...</Text>
+            </View>
+          ) : recentExpenses.length === 0 ? (
+            <View style={styles.emptyContainer}>
+              <View style={styles.emptyIconCircle}>
+                <Text style={styles.emptyIconText}>₹</Text>
+              </View>
+              <Text style={styles.emptyTitle}>No expenses recorded</Text>
+              <Text style={styles.emptySubtitle}>
+                Add your first transaction to start tracking your spending.
+              </Text>
+              <TouchableOpacity
+                style={styles.emptyButton}
+                activeOpacity={0.8}
+                onPress={() => navigation.navigate('ExpenseForm')}
+              >
+                <Text style={styles.emptyButtonText}>+ Add Expense</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            recentExpenses.map((expense, index) => (
+              <React.Fragment key={expense.id || expense.localId || index}>
+                <ExpenseRow expense={expense} />
+                {index !== recentExpenses.length - 1 ? (
+                  <View style={styles.rowDivider} />
+                ) : null}
+              </React.Fragment>
+            ))
+          )}
+        </View>
+
+        {/* SYNC OVERVIEW CARD */}
+        <SectionHeader title="Cloud Sync Status" />
+
+        <View style={styles.syncCard}>
+          <View style={styles.syncHeaderRow}>
+            <Text style={styles.syncProgressLabel}>Device Sync Health</Text>
+            <Text style={styles.syncProgressPercent}>{syncPercent}%</Text>
+          </View>
+
+          <View style={styles.progressTrack}>
+            <View
+              style={[
+                styles.progressFill,
+                {
+                  width: `${syncPercent}%`,
+                  backgroundColor:
+                    pendingCount > 0 ? COLORS.warningDot : COLORS.accent,
+                },
+              ]}
+            />
+          </View>
+
+          <View style={styles.syncStatsGrid}>
+            <View style={styles.syncStatBox}>
+              <View style={styles.syncStatLabelRow}>
+                <View
+                  style={[
+                    styles.statusDot,
+                    { backgroundColor: COLORS.successDot },
+                  ]}
+                />
+                <Text style={styles.syncStatLabel}>Synced</Text>
+              </View>
+              <Text style={styles.syncStatValue}>{syncedCount}</Text>
+            </View>
+
+            <View style={styles.syncStatDivider} />
+
+            <View style={styles.syncStatBox}>
+              <View style={styles.syncStatLabelRow}>
+                <View
+                  style={[
+                    styles.statusDot,
+                    { backgroundColor: COLORS.warningDot },
+                  ]}
+                />
+                <Text style={styles.syncStatLabel}>Pending</Text>
+              </View>
+              <Text
+                style={[
+                  styles.syncStatValue,
+                  pendingCount > 0 && { color: COLORS.warningText },
+                ]}
+              >
+                {pendingCount}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.syncButtonWrap}>
+            <Button
+              title={
+                pendingCount > 0
+                  ? `Sync ${pendingCount} Pending Expense${pendingCount > 1 ? 's' : ''}`
+                  : 'Sync with Cloud'
+              }
+              onPress={handleSync}
+              loading={syncing}
+            />
+          </View>
+        </View>
+
+        {/* FOOTER & SIGN OUT */}
+        <View style={styles.footer}>
+          <Text style={styles.footerText}>
+            Stored locally on this device  •  Offline-first
+          </Text>
+
+          <TouchableOpacity
+            style={styles.logoutButton}
+            activeOpacity={0.75}
+            onPress={handleLogout}
+          >
+            <Text style={styles.logoutText}>Sign Out</Text>
+          </TouchableOpacity>
+        </View>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+/* =========================================================
+   STYLES
+========================================================= */
+
+const cardShadow = Platform.select({
+  ios: {
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.05,
+    shadowOffset: { width: 0, height: 4 },
+    shadowRadius: 12,
+  },
+  android: {
+    elevation: 2,
+  },
+});
+
+const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  container: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  contentContainer: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 36,
+  },
+
+  /* HEADER */
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 20,
+  },
+  headerEyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.4,
+    color: COLORS.textMuted,
+    marginBottom: 4,
+  },
+  headerTitle: {
+    fontSize: 24,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    color: COLORS.textPrimary,
+  },
+  profileButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    justifyContent: 'center',
+    alignItems: 'center',
+    ...cardShadow,
+  },
+  profileInitials: {
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+    color: COLORS.textPrimary,
+  },
+
+  /* HERO CARD */
+  heroCard: {
+    backgroundColor: COLORS.heroBg,
+    borderRadius: 22,
+    padding: 22,
+    marginBottom: 26,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: COLORS.heroBorder,
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0F172A',
+        shadowOpacity: 0.22,
+        shadowOffset: { width: 0, height: 10 },
+        shadowRadius: 20,
+      },
+      android: {
+        elevation: 6,
+      },
+    }),
+  },
+  heroGlow: {
+    position: 'absolute',
+    top: -60,
+    right: -40,
+    width: 170,
+    height: 170,
+    borderRadius: 85,
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+  },
+  heroTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  heroLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.3,
+    color: '#94A3B8',
+  },
+  heroStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.28)',
+  },
+  heroStatusPillPending: {
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderColor: 'rgba(245, 158, 11, 0.3)',
+  },
+  heroStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: 6,
+  },
+  heroStatusText: {
+    color: '#F8FAFC',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  heroAmountRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    marginTop: 14,
+  },
+  heroCurrency: {
+    fontSize: 22,
+    fontWeight: '600',
+    color: '#94A3B8',
+    marginRight: 4,
+  },
+  heroAmountWhole: {
+    fontSize: 36,
+    fontWeight: '800',
+    letterSpacing: -1,
+    color: '#FFFFFF',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+  heroAmountDecimal: {
+    fontSize: 20,
+    fontWeight: '600',
+    color: '#64748B',
+    fontVariant: ['tabular-nums'],
+  },
+  heroDivider: {
+    height: 1,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    marginVertical: 18,
+  },
+  heroMetricsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  heroMetricItem: {
+    flex: 1,
+  },
+  heroVerticalDivider: {
+    width: 1,
+    height: 28,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    marginHorizontal: 16,
+  },
+  heroMetricLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#94A3B8',
+  },
+  heroMetricValue: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#F8FAFC',
+    marginTop: 4,
+    fontVariant: ['tabular-nums'],
+  },
+
+  /* SECTION HEADER */
+  sectionHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  sectionTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+    color: COLORS.textPrimary,
+  },
+  sectionAction: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.accentDark,
+  },
+
+  /* QUICK ACTIONS */
+  quickActionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 26,
+  },
+  actionCard: {
+    flex: 1,
+    backgroundColor: COLORS.surface,
+    borderRadius: 16,
+    paddingVertical: 14,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    ...cardShadow,
+  },
+  actionCardPrimary: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: '#A7F3D0',
+  },
+  actionIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: '#F1F5F9',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  actionIconBoxPrimary: {
+    backgroundColor: COLORS.accentDark,
+  },
+  actionSymbol: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  actionSymbolPrimary: {
+    color: '#FFFFFF',
+  },
+  actionTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+    textAlign: 'center',
+  },
+  actionTitlePrimary: {
+    color: '#065F46',
+  },
+  actionSubtitle: {
+    fontSize: 10,
+    fontWeight: '500',
+    color: COLORS.textMuted,
+    marginTop: 3,
+    textAlign: 'center',
+  },
+  actionSubtitlePrimary: {
+    color: '#047857',
+  },
+
+  /* RECENT EXPENSES CARD */
+  card: {
+    backgroundColor: COLORS.surface,
+    borderRadius: 18,
+    paddingHorizontal: 16,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 26,
+    ...cardShadow,
+  },
+  expenseRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 14,
+  },
+  categoryBadge: {
+    width: 42,
+    height: 42,
+    borderRadius: 13,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  categoryCode: {
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  expenseDetails: {
+    flex: 1,
+    marginLeft: 12,
+    marginRight: 8,
+  },
+  expenseTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  expenseMeta: {
+    fontSize: 12,
+    fontWeight: '500',
+    color: COLORS.textMuted,
+    marginTop: 3,
+  },
+  expenseRight: {
+    alignItems: 'flex-end',
+  },
+  expenseAmount: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+    fontVariant: ['tabular-nums'],
+  },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 999,
+    marginTop: 5,
+  },
+  statusDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    marginRight: 5,
+  },
+  statusPillText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  rowDivider: {
+    height: 1,
+    backgroundColor: COLORS.divider,
+  },
+
+  /* LOADING & EMPTY STATE */
+  loadingState: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 28,
+    gap: 10,
+  },
+  loadingText: {
+    fontSize: 13,
+    fontWeight: '500',
+    color: COLORS.textSecondary,
+  },
+  emptyContainer: {
+    paddingVertical: 32,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+  },
+  emptyIconCircle: {
+    width: 52,
+    height: 52,
+    borderRadius: 16,
+    backgroundColor: COLORS.accentSoft,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 14,
+  },
+  emptyIconText: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: COLORS.accentDark,
+  },
+  emptyTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  emptySubtitle: {
+    fontSize: 13,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginTop: 6,
+    lineHeight: 19,
+  },
+  emptyButton: {
+    backgroundColor: COLORS.heroBg,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: 12,
+    marginTop: 18,
+  },
+  emptyButtonText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+
+  /* SYNC OVERVIEW CARD */
+  syncCard: {
+    backgroundColor: COLORS.surface,
+    borderRadius: 18,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 24,
+    ...cardShadow,
+  },
+  syncHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  syncProgressLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  syncProgressPercent: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+    fontVariant: ['tabular-nums'],
+  },
+  progressTrack: {
+    height: 7,
+    borderRadius: 999,
+    backgroundColor: '#E2E8F0',
+    overflow: 'hidden',
+    marginBottom: 16,
+  },
+  progressFill: {
+    height: '100%',
+    borderRadius: 999,
+  },
+  syncStatsGrid: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    marginBottom: 16,
+  },
+  syncStatBox: {
+    flex: 1,
+  },
+  syncStatLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  syncStatLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  syncStatValue: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+    marginTop: 4,
+    fontVariant: ['tabular-nums'],
+  },
+  syncStatDivider: {
+    width: 1,
+    height: 36,
+    backgroundColor: COLORS.border,
+    marginHorizontal: 14,
+  },
+  syncButtonWrap: {
+    marginTop: 2,
+  },
+
+  /* FOOTER & SIGN OUT */
+  footer: {
+    alignItems: 'center',
+    gap: 14,
+  },
+  footerText: {
+    fontSize: 12,
+    fontWeight: '500',
+    color: COLORS.textMuted,
+    textAlign: 'center',
+  },
+  logoutButton: {
+    width: '100%',
+    alignItems: 'center',
+    paddingVertical: 13,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.dangerBorder,
+    borderRadius: 14,
+  },
+  logoutText: {
+    color: COLORS.dangerText,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+});
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\screens\ExpenseFormScreen.js =====
+import React, { useEffect, useState } from 'react';
+import {
+  View,
+  Text,
+  TextInput,
+  ScrollView,
+  Alert,
+  TouchableOpacity,
+  Image,
+  StyleSheet,
+  StatusBar,
+  KeyboardAvoidingView,
+  Platform,
+  ActivityIndicator,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
+import DatePicker from 'react-native-date-picker';
+
+import { Field, Button } from '../components/UI';
+import { addExpense, updateExpense, getExpense } from '../db/expenseStore';
+import { COLORS, RADIUS, SHADOWS } from '../theme/tokens';
+
+const PRESET_CATEGORIES = [
+  'Food',
+  'Travel',
+  'Shopping',
+  'Bills',
+  'Health',
+  'Education',
+  'Entertainment',
+  'Other',
+];
+
+const toLocalIsoDate = d => {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const parseStoredDate = value => {
+  if (!value) return new Date();
+  const str = String(value).trim();
+  const candidate = str.length === 10 ? `${str}T00:00:00` : str;
+  const parsed = new Date(candidate);
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+};
+
+const formatDisplayDate = d => {
+  try {
+    return d.toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return toLocalIsoDate(d);
+  }
+};
+
+export default function ExpenseFormScreen({ route, navigation, onChanged }) {
+  const id = route.params?.localId;
+  const editing = Boolean(id);
+
+  const [title, setTitle] = useState('');
+  const [amount, setAmount] = useState('');
+  const [category, setCategory] = useState('Food');
+  const [date, setDate] = useState(new Date());
+  const [notes, setNotes] = useState('');
+  const [imagePath, setImagePath] = useState(null);
+  const [dateOpen, setDateOpen] = useState(false);
+
+  const [loadingInitial, setLoadingInitial] = useState(editing);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    navigation.setOptions({
+      title: editing ? 'Edit Expense' : 'Add Expense',
+    });
+  }, [editing, navigation]);
+
+  useEffect(() => {
+    if (!id) return undefined;
+    let active = true;
+
+    (async () => {
+      try {
+        const record = await getExpense(id);
+        if (!active) return;
+
+        if (!record) {
+          Alert.alert('Not Found', 'Expense record could not be found.');
+          navigation.goBack();
+          return;
+        }
+
+        setTitle(record.title || '');
+        setAmount(String(record.amount ?? ''));
+        setCategory(record.category || 'Other');
+        setDate(parseStoredDate(record.expenseDate || record.date));
+        setNotes(record.notes || '');
+        setImagePath(record.imagePath || null);
+      } catch {
+        Alert.alert('Error', 'Unable to load expense details.');
+      } finally {
+        if (active) setLoadingInitial(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [id, navigation]);
+
+  const handleAmountChange = text => {
+    // Allow digits and at most one decimal point
+    const cleaned = text.replace(/[^0-9.]/g, '');
+    const parts = cleaned.split('.');
+    if (parts.length > 2) return;
+    setAmount(cleaned);
+  };
+
+  const captureReceipt = async () => {
+    try {
+      const r = await launchCamera({
+        mediaType: 'photo',
+        quality: 0.8,
+        saveToPhotos: false,
+      });
+      if (!r?.didCancel && !r?.errorCode && r?.assets?.[0]?.uri) {
+        setImagePath(r.assets[0].uri);
+      }
+    } catch {
+      Alert.alert('Camera Error', 'Unable to open camera.');
+    }
+  };
+
+  const pickReceipt = async () => {
+    try {
+      const r = await launchImageLibrary({
+        mediaType: 'photo',
+        quality: 0.8,
+        selectionLimit: 1,
+      });
+      if (!r?.didCancel && !r?.errorCode && r?.assets?.[0]?.uri) {
+        setImagePath(r.assets[0].uri);
+      }
+    } catch {
+      Alert.alert('Gallery Error', 'Unable to open photo library.');
+    }
+  };
+
+  const handleSave = async () => {
+    const numericAmount = Number(amount);
+
+    if (!title.trim()) {
+      return Alert.alert('Validation', 'Please enter a title.');
+    }
+    if (!amount.trim() || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return Alert.alert('Validation', 'Please enter a valid amount greater than 0.');
+    }
+    if (!category.trim()) {
+      return Alert.alert('Validation', 'Please select or enter a category.');
+    }
+
+    const payload = {
+      title: title.trim(),
+      amount: numericAmount,
+      category: category.trim(),
+      expenseDate: toLocalIsoDate(date),
+      notes: notes.trim(),
+      imagePath,
+    };
+
+    setSaving(true);
+    try {
+      if (editing) {
+        await updateExpense(id, payload);
+      } else {
+        await addExpense(payload);
+      }
+      await onChanged?.();
+      navigation.goBack();
+    } catch (e) {
+      Alert.alert('Save Failed', e?.message || 'Unable to save expense.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loadingInitial) {
+    return (
+      <SafeAreaView style={styles.safeArea} edges={['left', 'right', 'bottom']}>
+        <View style={styles.centerLoading}>
+          <ActivityIndicator size="small" color={COLORS.accentDark} />
+          <Text style={styles.loadingText}>Loading expense...</Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['left', 'right', 'bottom']}>
+      <StatusBar barStyle="dark-content" backgroundColor={COLORS.bg} />
+
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <ScrollView
+          contentContainerStyle={styles.contentContainer}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {/* AMOUNT HERO CARD */}
+          <View style={styles.amountHeroCard}>
+            <Text style={styles.amountHeroLabel}>EXPENSE AMOUNT</Text>
+            <View style={styles.amountInputRow}>
+              <Text style={styles.currencyPrefix}>₹</Text>
+              <TextInput
+                value={amount}
+                onChangeText={handleAmountChange}
+                keyboardType="decimal-pad"
+                placeholder="0.00"
+                placeholderTextColor="#475569"
+                style={styles.amountInput}
+                autoFocus={!editing}
+              />
+            </View>
+          </View>
+
+          {/* DETAILS CARD */}
+          <Text style={styles.sectionTitle}>Transaction Details</Text>
+          <View style={styles.card}>
+            <Field
+              label="Title *"
+              value={title}
+              onChangeText={setTitle}
+              placeholder="e.g. Monthly Groceries, Fuel, Lunch"
+            />
+
+            {/* QUICK CATEGORY CHIPS */}
+            <Text style={styles.fieldLabel}>Category *</Text>
+            <View style={styles.chipsWrap}>
+              {PRESET_CATEGORIES.map(item => {
+                const active = category.trim().toLowerCase() === item.toLowerCase();
+                return (
+                  <TouchableOpacity
+                    key={item}
+                    onPress={() => setCategory(item)}
+                    activeOpacity={0.75}
+                    style={[styles.chip, active && styles.chipActive]}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        active && styles.chipTextActive,
+                      ]}
+                    >
+                      {item}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <Field
+              label="Custom / Selected Category"
+              value={category}
+              onChangeText={setCategory}
+              placeholder="Or type a custom category"
+            />
+
+            {/* DATE PICKER FIELD */}
+            <View style={styles.inputGroup}>
+              <Text style={styles.fieldLabel}>Expense Date *</Text>
+              <TouchableOpacity
+                onPress={() => setDateOpen(true)}
+                activeOpacity={0.75}
+                style={styles.dateButton}
+              >
+                <Text style={styles.dateValue}>{formatDisplayDate(date)}</Text>
+                <Text style={styles.dateAction}>Change</Text>
+              </TouchableOpacity>
+            </View>
+
+            <Field
+              label="Notes (Optional)"
+              value={notes}
+              onChangeText={setNotes}
+              multiline
+              placeholder="Add bill reference, merchant, or split note"
+              style={styles.notesInput}
+            />
+          </View>
+
+          {/* RECEIPT PHOTO CARD */}
+          <Text style={styles.sectionTitle}>Receipt Attachment</Text>
+          <View style={styles.card}>
+            {imagePath ? (
+              <View>
+                <Image
+                  source={{ uri: imagePath }}
+                  style={styles.receiptPreview}
+                  resizeMode="cover"
+                />
+                <View style={styles.receiptActionsRow}>
+                  <TouchableOpacity
+                    onPress={captureReceipt}
+                    activeOpacity={0.75}
+                    style={styles.receiptSecondaryBtn}
+                  >
+                    <Text style={styles.receiptSecondaryText}>Retake</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => setImagePath(null)}
+                    activeOpacity={0.75}
+                    style={styles.receiptRemoveBtn}
+                  >
+                    <Text style={styles.receiptRemoveText}>Remove</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : (
+              <View style={styles.receiptButtonsRow}>
+                <TouchableOpacity
+                  onPress={captureReceipt}
+                  activeOpacity={0.75}
+                  style={styles.receiptPickerBtn}
+                >
+                  <Text style={styles.receiptPickerTitle}>Camera</Text>
+                  <Text style={styles.receiptPickerSub}>Capture receipt</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={pickReceipt}
+                  activeOpacity={0.75}
+                  style={styles.receiptPickerBtn}
+                >
+                  <Text style={styles.receiptPickerTitle}>Gallery</Text>
+                  <Text style={styles.receiptPickerSub}>Choose photo</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </View>
+
+          {/* SAVE BUTTON */}
+          <Button
+            title={editing ? 'Update Expense' : 'Save Expense'}
+            onPress={handleSave}
+            loading={saving}
+          />
+          <Text style={styles.helperNote}>
+            Saved locally first • Automatically marked for cloud sync
+          </Text>
+        </ScrollView>
+      </KeyboardAvoidingView>
+
+      <DatePicker
+        modal
+        open={dateOpen}
+        date={date}
+        mode="date"
+        maximumDate={new Date()}
+        onConfirm={selectedDate => {
+          setDate(selectedDate);
+          setDateOpen(false);
+        }}
+        onCancel={() => setDateOpen(false)}
+      />
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  contentContainer: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 40,
+  },
+  centerLoading: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 10,
+  },
+  loadingText: {
+    fontSize: 13,
+    color: COLORS.textSecondary,
+  },
+
+  /* AMOUNT HERO */
+  amountHeroCard: {
+    backgroundColor: COLORS.heroBg,
+    borderRadius: RADIUS.xl,
+    padding: 20,
+    marginBottom: 24,
+    borderWidth: 1,
+    borderColor: COLORS.heroBorder,
+    ...SHADOWS.hero,
+  },
+  amountHeroLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.3,
+    color: '#94A3B8',
+    marginBottom: 8,
+  },
+  amountInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  currencyPrefix: {
+    fontSize: 28,
+    fontWeight: '700',
+    color: COLORS.accent,
+    marginRight: 8,
+  },
+  amountInput: {
+    flex: 1,
+    fontSize: 34,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    paddingVertical: 4,
+    fontVariant: ['tabular-nums'],
+  },
+
+  /* CARDS & FIELDS */
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+    marginBottom: 10,
+  },
+  card: {
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.lg,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 22,
+    ...SHADOWS.card,
+  },
+  fieldLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+    marginBottom: 8,
+  },
+  chipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 16,
+  },
+  chip: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: RADIUS.pill,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  chipActive: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accentDark,
+  },
+  chipText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  chipTextActive: {
+    color: COLORS.successText,
+    fontWeight: '700',
+  },
+  inputGroup: {
+    marginBottom: 16,
+  },
+  dateButton: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+  },
+  dateValue: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: COLORS.textPrimary,
+    fontVariant: ['tabular-nums'],
+  },
+  dateAction: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.accentDark,
+  },
+  notesInput: {
+    minHeight: 80,
+    textAlignVertical: 'top',
+  },
+
+  /* RECEIPT */
+  receiptButtonsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  receiptPickerBtn: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderStyle: 'dashed',
+    borderRadius: RADIUS.md,
+    paddingVertical: 18,
+    alignItems: 'center',
+  },
+  receiptPickerTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  receiptPickerSub: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    marginTop: 4,
+  },
+  receiptPreview: {
+    width: '100%',
+    height: 180,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.bg,
+  },
+  receiptActionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 12,
+  },
+  receiptSecondaryBtn: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.accentSoft,
+    alignItems: 'center',
+  },
+  receiptSecondaryText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.successText,
+  },
+  receiptRemoveBtn: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.dangerBg,
+    borderWidth: 1,
+    borderColor: COLORS.dangerBorder,
+    alignItems: 'center',
+  },
+  receiptRemoveText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.dangerText,
+  },
+  helperNote: {
+    fontSize: 12,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginTop: 14,
+  },
+});
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\screens\ExpenseListScreen.js =====
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  View,
+  Text,
+  FlatList,
+  ScrollView,
+  TextInput,
+  TouchableOpacity,
+  Alert,
+  RefreshControl,
+  StyleSheet,
+  StatusBar,
+  ActivityIndicator,
+} from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { listExpenses, deleteExpense } from '../db/expenseStore';
+import { COLORS, RADIUS, SHADOWS } from '../theme/tokens';
+
+const CATEGORY_META = {
+  Food: { code: 'FD', bg: '#FFF7ED', text: '#C2410C' },
+  Travel: { code: 'TR', bg: '#EFF6FF', text: '#1D4ED8' },
+  Shopping: { code: 'SH', bg: '#FAF5FF', text: '#7E22CE' },
+  Bills: { code: 'BL', bg: '#F1F5F9', text: '#334155' },
+  Health: { code: 'HL', bg: '#FFF1F2', text: '#BE123C' },
+  Education: { code: 'ED', bg: '#EEF2FF', text: '#4338CA' },
+  Entertainment: { code: 'EN', bg: '#FDF2F8', text: '#BE185D' },
+  Other: { code: 'OT', bg: '#ECFDF5', text: '#047857' },
+};
+
+const STATUS_FILTERS = [
+  { key: 'ALL', label: 'All' },
+  { key: 'PENDING', label: 'Pending' },
+  { key: 'SYNCED', label: 'Synced' },
+];
+
+const formatDate = dateValue => {
+  if (!dateValue) return '';
+  try {
+    const str = String(dateValue).trim();
+    const d = new Date(str.length === 10 ? `${str}T00:00:00` : str);
+    if (Number.isNaN(d.getTime())) return str;
+    return d.toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return String(dateValue);
+  }
+};
+
+const getCategoryMeta = category => {
+  if (CATEGORY_META[category]) return CATEGORY_META[category];
+  const code = String(category || 'OT')
+    .trim()
+    .slice(0, 2)
+    .toUpperCase();
+  return { code: code || 'OT', bg: '#F1F5F9', text: '#334155' };
+};
+
+const ExpenseListItem = React.memo(({ item, onEdit, onDelete }) => {
+  const category = item.category || 'Other';
+  const meta = getCategoryMeta(category);
+  const isSynced = item.syncStatus === 'SYNCED';
+
+  return (
+    <View style={styles.itemCard}>
+      <View style={styles.itemTopRow}>
+        <View style={[styles.categoryBadge, { backgroundColor: meta.bg }]}>
+          <Text style={[styles.categoryCode, { color: meta.text }]}>
+            {meta.code}
+          </Text>
+        </View>
+
+        <View style={styles.itemDetails}>
+          <Text style={styles.itemTitle} numberOfLines={1}>
+            {item.title || category}
+          </Text>
+          <Text style={styles.itemMeta} numberOfLines={1}>
+            {category} • {formatDate(item.expenseDate || item.date)}
+            {item.imagePath ? ' • Receipt' : ''}
+          </Text>
+        </View>
+
+        <View style={styles.itemRight}>
+          <Text style={styles.itemAmount}>
+            -₹
+            {Number(item.amount || 0).toLocaleString('en-IN', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}
+          </Text>
+
+          <View
+            style={[
+              styles.statusPill,
+              {
+                backgroundColor: isSynced
+                  ? COLORS.successBg
+                  : COLORS.warningBg,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.statusDot,
+                {
+                  backgroundColor: isSynced
+                    ? COLORS.successDot
+                    : COLORS.warningDot,
+                },
+              ]}
+            />
+            <Text
+              style={[
+                styles.statusPillText,
+                {
+                  color: isSynced ? COLORS.successText : COLORS.warningText,
+                },
+              ]}
+            >
+              {isSynced ? 'Synced' : 'Pending'}
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      {item.notes ? (
+        <Text style={styles.itemNotes} numberOfLines={2}>
+          {item.notes}
+        </Text>
+      ) : null}
+
+      <View style={styles.itemFooter}>
+        <TouchableOpacity
+          onPress={() => onEdit(item)}
+          activeOpacity={0.75}
+          style={styles.editBtn}
+        >
+          <Text style={styles.editBtnText}>Edit</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={() => onDelete(item)}
+          activeOpacity={0.75}
+          style={styles.deleteBtn}
+        >
+          <Text style={styles.deleteBtnText}>Delete</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+});
+
+export default function ExpenseListScreen({
+  navigation,
+  refreshKey,
+  onChanged,
+}) {
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [categoryFilter, setCategoryFilter] = useState('All');
+
+  const load = useCallback(async ({ isRefresh = false } = {}) => {
+    try {
+      if (isRefresh) setRefreshing(true);
+      const data = await listExpenses();
+      setItems(Array.isArray(data) ? data : []);
+    } catch {
+      Alert.alert('Error', 'Unable to load expenses.');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      load();
+    }, [load]),
+  );
+
+  // Auto-sync hone par bina navigate kiye live refresh karein
+  useEffect(() => {
+    if (refreshKey !== undefined) {
+      load();
+    }
+  }, [refreshKey, load]);
+
+  const categories = useMemo(() => {
+    const set = new Set(['All']);
+    items.forEach(x => {
+      if (x.category) set.add(x.category);
+    });
+    return Array.from(set);
+  }, [items]);
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+
+    return items.filter(item => {
+      if (statusFilter === 'SYNCED' && item.syncStatus !== 'SYNCED') {
+        return false;
+      }
+      if (statusFilter === 'PENDING' && item.syncStatus === 'SYNCED') {
+        return false;
+      }
+      if (categoryFilter !== 'All' && item.category !== categoryFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${item.title || ''} ${item.category || ''} ${item.notes || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [items, search, statusFilter, categoryFilter]);
+
+  const filteredTotal = useMemo(
+    () =>
+      filteredItems.reduce((sum, x) => sum + Number(x.amount || 0), 0),
+    [filteredItems],
+  );
+
+  const handleEdit = useCallback(
+    item => {
+      navigation.navigate('ExpenseForm', { localId: item.localId || item.id });
+    },
+    [navigation],
+  );
+
+  const handleDelete = useCallback(
+    item => {
+      Alert.alert(
+        'Delete Expense',
+        `Delete "${item.title || item.category}"?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Delete',
+            style: 'destructive',
+            onPress: async () => {
+              await deleteExpense(item.localId || item.id);
+              await onChanged?.();
+              await load();
+            },
+          },
+        ],
+      );
+    },
+    [load, onChanged],
+  );
+
+  const renderItem = useCallback(
+    ({ item }) => (
+      <ExpenseListItem
+        item={item}
+        onEdit={handleEdit}
+        onDelete={handleDelete}
+      />
+    ),
+    [handleEdit, handleDelete],
+  );
+
+  const hasActiveFilter =
+    Boolean(search.trim()) ||
+    statusFilter !== 'ALL' ||
+    categoryFilter !== 'All';
+
+  const resetFilters = () => {
+    setSearch('');
+    setStatusFilter('ALL');
+    setCategoryFilter('All');
+  };
+
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['left', 'right', 'bottom']}>
+      <StatusBar barStyle="dark-content" backgroundColor={COLORS.bg} />
+
+      {/* TOP SUMMARY & CONTROLS */}
+      <View style={styles.controlsWrap}>
+        <View style={styles.summaryBar}>
+          <View>
+            <Text style={styles.summaryLabel}>
+              {hasActiveFilter ? 'FILTERED TOTAL' : 'TOTAL SPENT'}
+            </Text>
+            <Text style={styles.summaryTotal}>
+              ₹
+              {filteredTotal.toLocaleString('en-IN', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
+            </Text>
+          </View>
+          <View style={styles.countBadge}>
+            <Text style={styles.countBadgeText}>
+              {filteredItems.length}{' '}
+              {filteredItems.length === 1 ? 'record' : 'records'}
+            </Text>
+          </View>
+        </View>
+
+        {/* SEARCH BAR */}
+        <View style={styles.searchBox}>
+          <TextInput
+            value={search}
+            onChangeText={setSearch}
+            placeholder="Search title, category, or notes..."
+            placeholderTextColor={COLORS.textMuted}
+            style={styles.searchInput}
+          />
+          {search.length > 0 ? (
+            <TouchableOpacity
+              onPress={() => setSearch('')}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              style={styles.clearBtn}
+            >
+              <Text style={styles.clearBtnText}>✕</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+
+        {/* STATUS SEGMENTED FILTER */}
+        <View style={styles.statusRow}>
+          {STATUS_FILTERS.map(f => {
+            const active = statusFilter === f.key;
+            return (
+              <TouchableOpacity
+                key={f.key}
+                onPress={() => setStatusFilter(f.key)}
+                activeOpacity={0.75}
+                style={[
+                  styles.statusChip,
+                  active && styles.statusChipActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.statusChipText,
+                    active && styles.statusChipTextActive,
+                  ]}
+                >
+                  {f.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        {/* CATEGORY CHIPS */}
+        {categories.length > 1 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.categoryScroll}
+          >
+            {categories.map(cat => {
+              const active = categoryFilter === cat;
+              return (
+                <TouchableOpacity
+                  key={cat}
+                  onPress={() => setCategoryFilter(cat)}
+                  activeOpacity={0.75}
+                  style={[
+                    styles.catChip,
+                    active && styles.catChipActive,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.catChipText,
+                      active && styles.catChipTextActive,
+                    ]}
+                  >
+                    {cat}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        ) : null}
+      </View>
+
+      {/* EXPENSE LIST */}
+      {loading ? (
+        <View style={styles.centerLoading}>
+          <ActivityIndicator size="small" color={COLORS.accentDark} />
+          <Text style={styles.loadingText}>Loading expenses...</Text>
+        </View>
+      ) : (
+        <FlatList
+          data={filteredItems}
+          keyExtractor={x => String(x.localId || x.id)}
+          renderItem={renderItem}
+          contentContainerStyle={styles.listContent}
+          showsVerticalScrollIndicator={false}
+          initialNumToRender={12}
+          maxToRenderPerBatch={15}
+          windowSize={7}
+          removeClippedSubviews
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => load({ isRefresh: true })}
+              tintColor={COLORS.heroBg}
+              colors={[COLORS.accentDark]}
+            />
+          }
+          ListEmptyComponent={
+            <View style={styles.emptyBox}>
+              <View style={styles.emptyIconCircle}>
+                <Text style={styles.emptyIconText}>₹</Text>
+              </View>
+              <Text style={styles.emptyTitle}>
+                {hasActiveFilter ? 'No matching expenses' : 'No expenses yet'}
+              </Text>
+              <Text style={styles.emptySub}>
+                {hasActiveFilter
+                  ? 'Try adjusting your search or filter selection.'
+                  : 'Tap the + button below to record your first expense.'}
+              </Text>
+
+              {hasActiveFilter ? (
+                <TouchableOpacity
+                  onPress={resetFilters}
+                  activeOpacity={0.8}
+                  style={styles.emptyBtn}
+                >
+                  <Text style={styles.emptyBtnText}>Clear Filters</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          }
+        />
+      )}
+
+      {/* FLOATING ADD BUTTON */}
+      <TouchableOpacity
+        onPress={() => navigation.navigate('ExpenseForm')}
+        activeOpacity={0.85}
+        style={styles.fab}
+      >
+        <Text style={styles.fabText}>+</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  controlsWrap: {
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 10,
+    backgroundColor: COLORS.bg,
+    borderBottomWidth: 1,
+    borderColor: COLORS.divider,
+  },
+  summaryBar: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: COLORS.heroBg,
+    borderRadius: RADIUS.lg,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    marginBottom: 12,
+    ...SHADOWS.card,
+  },
+  summaryLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.2,
+    color: '#94A3B8',
+  },
+  summaryTotal: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  countBadge: {
+    backgroundColor: 'rgba(16, 185, 129, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.3)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+  },
+  countBadgeText: {
+    color: '#F8FAFC',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+
+  /* SEARCH */
+  searchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 14,
+    marginBottom: 10,
+  },
+  searchInput: {
+    flex: 1,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: COLORS.textPrimary,
+  },
+  clearBtn: {
+    paddingLeft: 8,
+  },
+  clearBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.textMuted,
+  },
+
+  /* STATUS & CATEGORY FILTERS */
+  statusRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 8,
+  },
+  statusChip: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+  },
+  statusChipActive: {
+    backgroundColor: COLORS.heroBg,
+    borderColor: COLORS.heroBg,
+  },
+  statusChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.textSecondary,
+  },
+  statusChipTextActive: {
+    color: '#FFFFFF',
+  },
+  categoryScroll: {
+    gap: 8,
+    paddingTop: 2,
+  },
+  catChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: RADIUS.pill,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  catChipActive: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accentDark,
+  },
+  catChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  catChipTextActive: {
+    color: COLORS.successText,
+    fontWeight: '700',
+  },
+
+  /* LIST & CARDS */
+  listContent: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 96,
+  },
+  itemCard: {
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.lg,
+    padding: 15,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    ...SHADOWS.card,
+  },
+  itemTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  categoryBadge: {
+    width: 42,
+    height: 42,
+    borderRadius: 13,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  categoryCode: {
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  itemDetails: {
+    flex: 1,
+    marginLeft: 12,
+    marginRight: 8,
+  },
+  itemTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  itemMeta: {
+    fontSize: 12,
+    color: COLORS.textMuted,
+    marginTop: 3,
+  },
+  itemRight: {
+    alignItems: 'flex-end',
+  },
+  itemAmount: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: COLORS.textPrimary,
+    fontVariant: ['tabular-nums'],
+  },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    marginTop: 5,
+  },
+  statusDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 2.5,
+    marginRight: 5,
+  },
+  statusPillText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  itemNotes: {
+    fontSize: 12,
+    color: COLORS.textSecondary,
+    marginTop: 10,
+    lineHeight: 17,
+  },
+  itemFooter: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 10,
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderColor: COLORS.divider,
+  },
+  editBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  editBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  deleteBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: RADIUS.sm,
+    backgroundColor: COLORS.dangerBg,
+    borderWidth: 1,
+    borderColor: COLORS.dangerBorder,
+  },
+  deleteBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.dangerText,
+  },
+
+  /* LOADING & EMPTY */
+  centerLoading: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 10,
+  },
+  loadingText: {
+    fontSize: 13,
+    color: COLORS.textSecondary,
+  },
+  emptyBox: {
+    alignItems: 'center',
+    paddingVertical: 64,
+    paddingHorizontal: 24,
+  },
+  emptyIconCircle: {
+    width: 54,
+    height: 54,
+    borderRadius: 16,
+    backgroundColor: COLORS.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 14,
+  },
+  emptyIconText: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: COLORS.accentDark,
+  },
+  emptyTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  emptySub: {
+    fontSize: 13,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginTop: 6,
+    lineHeight: 19,
+  },
+  emptyBtn: {
+    marginTop: 16,
+    backgroundColor: COLORS.heroBg,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: RADIUS.md,
+  },
+  emptyBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+
+  /* FAB */
+  fab: {
+    position: 'absolute',
+    right: 20,
+    bottom: 24,
+    width: 56,
+    height: 56,
+    borderRadius: 18,
+    backgroundColor: COLORS.accentDark,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...SHADOWS.hero,
+  },
+  fabText: {
+    color: '#FFFFFF',
+    fontSize: 28,
+    fontWeight: '700',
+    lineHeight: 30,
+  },
+});
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\screens\HomeScreen.js =====
+
+import React, { useState, useEffect } from 'react';
+
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+import {
+    View,
+    Text,
+    FlatList,
+    StyleSheet,
+    TouchableOpacity,
+    StatusBar,
+    ActivityIndicator,
+    Alert,
+    RefreshControl
+} from 'react-native';
+
+const HomeScreen = ({ navigation }) => {
+
+    const [username, setUsername] = useState('');
+    const [expenses, setExpenses] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+
+    // Screen Load
+    useEffect(() => {
+        getData();
+    }, []);
+
+    // Get User Data
+    const getData = async () => {
+
+        try {
+
+            const savedUsername = await AsyncStorage.getItem('Username');
+            const savedToken = await AsyncStorage.getItem('Token');
+
+            if (savedUsername) {
+                setUsername(savedUsername);
+            }
+
+            if (savedToken) {
+                await loadExpenses(savedToken);
+            } else {
+                setLoading(false);
+                Alert.alert('Session Expired', 'Please login again.');
+            }
+
+        } catch (error) {
+
+            setLoading(false);
+            console.log('Get Data Error:', error.message);
+
+        }
+    };
+
+    // GET Expense API
+    const loadExpenses = async (token) => {
+
+        try {
+
+            const response = await fetch(
+                'http://192.168.31.35:5237/api/Expense',
+                {
+                    method: 'GET',
+                    headers: {
+                        'Accept': '*/*',
+                        'Authorization': `Bearer ${token}`
+                    }
+                }
+            );
+
+            const data = await response.json();
+
+            if (response.ok) {
+
+                setExpenses(Array.isArray(data) ? data : []);
+
+                console.log('Expense API Response:', data);
+
+            } else {
+
+                console.log('API Error:', data);
+
+                Alert.alert('Error', 'Unable to load expenses');
+
+            }
+
+        } catch (error) {
+
+            console.log('GET API Error:', error.message);
+
+            Alert.alert('Error', 'Something went wrong');
+
+        } finally {
+
+            setLoading(false);
+            setRefreshing(false);
+
+        }
+    };
+
+    // Pull To Refresh
+    const onRefresh = async () => {
+
+        setRefreshing(true);
+
+        try {
+
+            const token = await AsyncStorage.getItem('Token');
+
+            if (token) {
+                await loadExpenses(token);
+            } else {
+                setRefreshing(false);
+            }
+
+        } catch (error) {
+
+            setRefreshing(false);
+            console.log(error.message);
+
+        }
+    };
+
+    // Logout
+    const logout = async () => {
+
+        try {
+
+            await AsyncStorage.removeItem('Username');
+            await AsyncStorage.removeItem('Email');
+            await AsyncStorage.removeItem('Id');
+            await AsyncStorage.removeItem('Token');
+
+            navigation.replace('Login');
+
+        } catch (error) {
+
+            console.log('Logout Error:', error.message);
+
+        }
+    };
+
+    // Total Expense
+    const totalExpense = expenses.reduce(
+        (total, item) => total + Number(item.amount || 0),
+        0
+    );
+
+    // Average Expense
+    const averageExpense = expenses.length > 0
+        ? totalExpense / expenses.length
+        : 0;
+
+    // Format Amount
+    const formatAmount = (amount) => {
+
+        return Number(amount || 0).toLocaleString('en-IN');
+
+    };
+
+    // Format Date
+    const formatDate = (date) => {
+
+        if (!date) return '';
+
+        const parts = date.split('-');
+
+        if (parts.length !== 3) return date;
+
+        const months = [
+            'Jan', 'Feb', 'Mar', 'Apr',
+            'May', 'Jun', 'Jul', 'Aug',
+            'Sep', 'Oct', 'Nov', 'Dec'
+        ];
+
+        return `${parts[2]} ${months[Number(parts[1]) - 1]} ${parts[0]}`;
+
+    };
+
+    // Category Color
+    const getCategoryColor = (category) => {
+
+        const colors = {
+            Recharge: '#EDE9FE',
+            Bills: '#DBEAFE',
+            Clothes: '#FCE7F3',
+            Petrol: '#FEF3C7',
+            Training: '#D1FAE5',
+            Udhari: '#FEE2E2'
+        };
+
+        return colors[category] || '#F1F5F9';
+
+    };
+
+    // Category Text Color
+    const getCategoryTextColor = (category) => {
+
+        const colors = {
+            Recharge: '#7C3AED',
+            Bills: '#2563EB',
+            Clothes: '#DB2777',
+            Petrol: '#D97706',
+            Training: '#059669',
+            Udhari: '#DC2626'
+        };
+
+        return colors[category] || '#475569';
+
+    };
+
+    // Expense List Item
+    const renderExpense = ({ item }) => {
+
+        return (
+
+            <View style={styles.expenseCard}>
+
+                <View style={styles.expenseTopRow}>
+
+                    <View style={styles.expenseLeft}>
+
+                        <View style={styles.expenseIcon}>
+                            <Text style={styles.expenseIconText}>
+                                ₹
+                            </Text>
+                        </View>
+
+                        <View style={styles.expenseDetails}>
+
+                            <Text style={styles.expenseTitle}>
+                                {item.title}
+                            </Text>
+
+                            <Text style={styles.expenseDate}>
+                                {formatDate(item.expenseDate)}
+                            </Text>
+
+                        </View>
+
+                    </View>
+
+                    <Text style={styles.expenseAmount}>
+                        - ₹{formatAmount(item.amount)}
+                    </Text>
+
+                </View>
+
+                <View style={styles.expenseBottomRow}>
+
+                    <View
+                        style={[
+                            styles.categoryBadge,
+                            {
+                                backgroundColor:
+                                    getCategoryColor(item.category)
+                            }
+                        ]}
+                    >
+
+                        <Text
+                            style={[
+                                styles.categoryText,
+                                {
+                                    color:
+                                        getCategoryTextColor(item.category)
+                                }
+                            ]}
+                        >
+                            {item.category}
+                        </Text>
+
+                    </View>
+
+                    <Text style={styles.expenseNotes} numberOfLines={1}>
+                        {item.notes}
+                    </Text>
+
+                </View>
+
+            </View>
+
+        );
+
+    };
+
+    // Dashboard Header
+    const renderHeader = () => {
+
+        return (
+
+            <View>
+
+                {/* Top Header */}
+
+                <View style={styles.header}>
+
+                    <View>
+
+                        <Text style={styles.welcomeText}>
+                            Welcome back,
+                        </Text>
+
+                        <Text style={styles.username}>
+                            {username || 'User'} 👋
+                        </Text>
+
+                    </View>
+
+                    <TouchableOpacity
+                        style={styles.logoutButton}
+                        onPress={logout}
+                    >
+
+                        <Text style={styles.logoutText}>
+                            Logout
+                        </Text>
+
+                    </TouchableOpacity>
+
+                </View>
+
+                {/* Balance Card */}
+
+                <View style={styles.totalCard}>
+
+                    <Text style={styles.totalLabel}>
+                        Total Expenses
+                    </Text>
+
+                    <Text style={styles.totalAmount}>
+                        ₹{formatAmount(totalExpense)}
+                    </Text>
+
+                    <View style={styles.totalFooter}>
+
+                        <Text style={styles.totalFooterText}>
+                            Across all transactions
+                        </Text>
+
+                        <Text style={styles.totalFooterText}>
+                            {expenses.length} Records
+                        </Text>
+
+                    </View>
+
+                </View>
+
+                {/* Statistics */}
+
+                <View style={styles.statsContainer}>
+
+                    <View style={styles.statCard}>
+
+                        <Text style={styles.statLabel}>
+                            Transactions
+                        </Text>
+
+                        <Text style={styles.statValue}>
+                            {expenses.length}
+                        </Text>
+
+                    </View>
+
+                    <View style={styles.statCard}>
+
+                        <Text style={styles.statLabel}>
+                            Average Expense
+                        </Text>
+
+                        <Text style={styles.statValue}>
+                            ₹{formatAmount(Math.round(averageExpense))}
+                        </Text>
+
+                    </View>
+
+                </View>
+
+                {/* Section Title */}
+
+                <View style={styles.sectionHeader}>
+
+                    <View>
+
+                        <Text style={styles.sectionTitle}>
+                            Recent Transactions
+                        </Text>
+
+                        <Text style={styles.sectionSubtitle}>
+                            Your expense history
+                        </Text>
+
+                    </View>
+
+                    <Text style={styles.recordCount}>
+                        {expenses.length} Records
+                    </Text>
+
+                </View>
+
+            </View>
+
+        );
+
+    };
+
+    // Loading Screen
+    if (loading) {
+
+        return (
+
+            <View style={styles.loadingContainer}>
+
+                <ActivityIndicator
+                    size="large"
+                    color="#4F46E5"
+                />
+
+                <Text style={styles.loadingText}>
+                    Loading Expenses...
+                </Text>
+
+            </View>
+
+        );
+
+    }
+
+    return (
+
+        <View style={styles.container}>
+
+            <StatusBar
+                backgroundColor="#F8FAFC"
+                barStyle="dark-content"
+            />
+
+            <FlatList
+
+                data={expenses}
+
+                keyExtractor={(item) => item.id.toString()}
+
+                renderItem={renderExpense}
+
+                ListHeaderComponent={renderHeader}
+
+                ListEmptyComponent={
+
+                    <View style={styles.emptyContainer}>
+
+                        <Text style={styles.emptyIcon}>
+                            ₹
+                        </Text>
+
+                        <Text style={styles.emptyTitle}>
+                            No Expenses Found
+                        </Text>
+
+                        <Text style={styles.emptySubtitle}>
+                            Your transactions will appear here.
+                        </Text>
+
+                    </View>
+
+                }
+
+                contentContainerStyle={styles.listContent}
+
+                showsVerticalScrollIndicator={false}
+
+                refreshControl={
+                    <RefreshControl
+                        refreshing={refreshing}
+                        onRefresh={onRefresh}
+                        colors={['#4F46E5']}
+                    />
+                }
+
+            />
+
+        </View>
+
+    );
+
+};
+
+const styles = StyleSheet.create({
+
+    container: {
+        flex: 1,
+        backgroundColor: '#F8FAFC'
+    },
+
+    listContent: {
+        paddingHorizontal: 18,
+        paddingTop: 15,
+        paddingBottom: 30
+    },
+
+    header: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: 22
+    },
+
+    welcomeText: {
+        fontSize: 14,
+        color: '#64748B'
+    },
+
+    username: {
+        fontSize: 23,
+        fontWeight: 'bold',
+        color: '#0F172A',
+        marginTop: 4
+    },
+
+    logoutButton: {
+        backgroundColor: '#FEE2E2',
+        paddingHorizontal: 16,
+        paddingVertical: 10,
+        borderRadius: 10
+    },
+
+    logoutText: {
+        color: '#DC2626',
+        fontWeight: '600',
+        fontSize: 13
+    },
+
+    totalCard: {
+        backgroundColor: '#4338CA',
+        borderRadius: 20,
+        padding: 22,
+        marginBottom: 16
+    },
+
+    totalLabel: {
+        fontSize: 15,
+        color: '#C7D2FE'
+    },
+
+    totalAmount: {
+        fontSize: 34,
+        fontWeight: 'bold',
+        color: '#FFFFFF',
+        marginTop: 10
+    },
+
+    totalFooter: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        marginTop: 22,
+        paddingTop: 15,
+        borderTopWidth: 1,
+        borderTopColor: '#6366F1'
+    },
+
+    totalFooterText: {
+        fontSize: 12,
+        color: '#E0E7FF'
+    },
+
+    statsContainer: {
+        flexDirection: 'row',
+        marginBottom: 25,
+        gap: 12
+    },
+
+    statCard: {
+        flex: 1,
+        backgroundColor: '#FFFFFF',
+        padding: 16,
+        borderRadius: 15,
+        borderWidth: 1,
+        borderColor: '#E2E8F0'
+    },
+
+    statLabel: {
+        fontSize: 12,
+        color: '#64748B'
+    },
+
+    statValue: {
+        fontSize: 21,
+        fontWeight: 'bold',
+        color: '#0F172A',
+        marginTop: 10
+    },
+
+    sectionHeader: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: 15
+    },
+
+    sectionTitle: {
+        fontSize: 19,
+        fontWeight: 'bold',
+        color: '#0F172A'
+    },
+
+    sectionSubtitle: {
+        fontSize: 12,
+        color: '#94A3B8',
+        marginTop: 4
+    },
+
+    recordCount: {
+        fontSize: 11,
+        color: '#4F46E5',
+        fontWeight: '600'
+    },
+
+    expenseCard: {
+        backgroundColor: '#FFFFFF',
+        padding: 15,
+        borderRadius: 15,
+        marginBottom: 12,
+        borderWidth: 1,
+        borderColor: '#E2E8F0'
+    },
+
+    expenseTopRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center'
+    },
+
+    expenseLeft: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        flex: 1,
+        marginRight: 8
+    },
+
+    expenseIcon: {
+        width: 43,
+        height: 43,
+        borderRadius: 13,
+        backgroundColor: '#EEF2FF',
+        alignItems: 'center',
+        justifyContent: 'center'
+    },
+
+    expenseIconText: {
+        fontSize: 21,
+        color: '#4F46E5',
+        fontWeight: 'bold'
+    },
+
+    expenseDetails: {
+        marginLeft: 12,
+        flex: 1
+    },
+
+    expenseTitle: {
+        fontSize: 14,
+        fontWeight: 'bold',
+        color: '#1E293B'
+    },
+
+    expenseDate: {
+        fontSize: 12,
+        color: '#94A3B8',
+        marginTop: 5
+    },
+
+    expenseAmount: {
+        fontSize: 15,
+        fontWeight: 'bold',
+        color: '#DC2626'
+    },
+
+    expenseBottomRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginTop: 14,
+        paddingTop: 12,
+        borderTopWidth: 1,
+        borderTopColor: '#F1F5F9'
+    },
+
+    categoryBadge: {
+        paddingHorizontal: 10,
+        paddingVertical: 5,
+        borderRadius: 7
+    },
+
+    categoryText: {
+        fontSize: 11,
+        fontWeight: '600'
+    },
+
+    expenseNotes: {
+        flex: 1,
+        fontSize: 11,
+        color: '#64748B',
+        marginLeft: 10
+    },
+
+    loadingContainer: {
+        flex: 1,
+        backgroundColor: '#F8FAFC',
+        justifyContent: 'center',
+        alignItems: 'center'
+    },
+
+    loadingText: {
+        marginTop: 12,
+        fontSize: 14,
+        color: '#64748B'
+    },
+
+    emptyContainer: {
+        alignItems: 'center',
+        paddingVertical: 45
+    },
+
+    emptyIcon: {
+        fontSize: 35,
+        fontWeight: 'bold',
+        color: '#94A3B8',
+        backgroundColor: '#E2E8F0',
+        paddingHorizontal: 20,
+        paddingVertical: 10,
+        borderRadius: 50,
+        overflow: 'hidden'
+    },
+
+    emptyTitle: {
+        fontSize: 17,
+        fontWeight: 'bold',
+        color: '#334155',
+        marginTop: 15
+    },
+
+    emptySubtitle: {
+        fontSize: 13,
+        color: '#94A3B8',
+        marginTop: 7
+    }
+
+});
+
+export default HomeScreen;
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\screens\LoginScreen.js =====
+import React, { useState } from 'react';
+import {
+  View,
+  Text,
+  Alert,
+  TouchableOpacity,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  StatusBar,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { Field, Button } from '../components/UI';
+import { login } from '../services/auth';
+import { getErrorMessage } from '../services/api';
+import { COLORS, RADIUS, SHADOWS } from '../theme/tokens';
+
+export default function LoginScreen({ navigation, onLoggedIn }) {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const handleSubmit = async () => {
+    const cleanEmail = email.trim();
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return Alert.alert('Validation', 'Please enter a valid email address.');
+    }
+    if (!password) {
+      return Alert.alert('Validation', 'Please enter your password.');
+    }
+
+    setLoading(true);
+    try {
+      const result = await login(cleanEmail, password);
+      if (result?.offline) {
+        Alert.alert(
+          'Offline Mode',
+          result.message || 'Signed in offline. Data will sync automatically when server is reachable.',
+        );
+      }
+      onLoggedIn();
+    } catch (e) {
+      Alert.alert('Login Failed', await getErrorMessage(e, 'Unable to login.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <SafeAreaView style={styles.safeArea}>
+      <StatusBar barStyle="dark-content" backgroundColor={COLORS.bg} />
+
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {/* BRAND HEADER */}
+          <View style={styles.brandBlock}>
+            <View style={styles.logoBadge}>
+              <Text style={styles.logoSymbol}>₹</Text>
+            </View>
+            <Text style={styles.brandEyebrow}>SMART EXPENSE TRACKER</Text>
+            <Text style={styles.title}>Welcome back</Text>
+            <Text style={styles.subtitle}>
+              Sign in to manage and sync your expenses across devices.
+            </Text>
+          </View>
+
+          {/* LOGIN CARD */}
+          <View style={styles.card}>
+            <Field
+              label="Email Address"
+              value={email}
+              onChangeText={setEmail}
+              keyboardType="email-address"
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="you@example.com"
+            />
+
+            <View style={styles.passwordWrapper}>
+              <Field
+                label="Password"
+                value={password}
+                onChangeText={setPassword}
+                secureTextEntry={!showPassword}
+                placeholder="Enter your password"
+                style={styles.passwordInput}
+              />
+              <TouchableOpacity
+                onPress={() => setShowPassword(prev => !prev)}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                style={styles.toggleBtn}
+              >
+                <Text style={styles.toggleText}>
+                  {showPassword ? 'Hide' : 'Show'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <Button title="Sign In" onPress={handleSubmit} loading={loading} />
+
+            <View style={styles.offlineHintBox}>
+              <View style={styles.offlineDot} />
+              <Text style={styles.offlineHintText}>
+                Offline-first: Previously signed-in accounts work without internet.
+              </Text>
+            </View>
+          </View>
+
+          {/* REGISTER LINK */}
+          <TouchableOpacity
+            onPress={() => navigation.navigate('Register')}
+            activeOpacity={0.75}
+            style={styles.footerLink}
+          >
+            <Text style={styles.footerText}>
+              Don&apos;t have an account?{' '}
+              <Text style={styles.footerTextAccent}>Create Account</Text>
+            </Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  scrollContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 22,
+    paddingVertical: 28,
+  },
+  brandBlock: {
+    marginBottom: 24,
+  },
+  logoBadge: {
+    width: 54,
+    height: 54,
+    borderRadius: 16,
+    backgroundColor: COLORS.heroBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 16,
+    ...SHADOWS.hero,
+  },
+  logoSymbol: {
+    fontSize: 26,
+    fontWeight: '800',
+    color: COLORS.accent,
+  },
+  brandEyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.4,
+    color: COLORS.accentDark,
+    marginBottom: 6,
+  },
+  title: {
+    fontSize: 28,
+    fontWeight: '800',
+    letterSpacing: -0.6,
+    color: COLORS.textPrimary,
+  },
+  subtitle: {
+    fontSize: 14,
+    color: COLORS.textSecondary,
+    marginTop: 6,
+    lineHeight: 20,
+  },
+  card: {
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.xl,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    ...SHADOWS.card,
+  },
+  passwordWrapper: {
+    position: 'relative',
+  },
+  passwordInput: {
+    paddingRight: 60,
+  },
+  toggleBtn: {
+    position: 'absolute',
+    right: 14,
+    top: 39,
+  },
+  toggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.accentDark,
+  },
+  offlineHintBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: COLORS.bg,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: 16,
+    borderWidth: 1,
+    borderColor: COLORS.divider,
+  },
+  offlineDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: COLORS.accent,
+    marginRight: 8,
+  },
+  offlineHintText: {
+    flex: 1,
+    fontSize: 11,
+    color: COLORS.textSecondary,
+    lineHeight: 16,
+  },
+  footerLink: {
+    paddingVertical: 20,
+    alignItems: 'center',
+  },
+  footerText: {
+    fontSize: 14,
+    color: COLORS.textSecondary,
+  },
+  footerTextAccent: {
+    fontWeight: '700',
+    color: COLORS.accentDark,
+  },
+});
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\screens\ProfileScreen.js =====
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  View,
+  Text,
+  ScrollView,
+  Alert,
+  TouchableOpacity,
+  Image,
+  StyleSheet,
+  StatusBar,
+  KeyboardAvoidingView,
+  Platform,
+  ActivityIndicator,
+} from 'react-native';
+import { COLORS } from '../theme/tokens';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { launchImageLibrary } from 'react-native-image-picker';
+import DatePicker from 'react-native-date-picker';
+
+import { Field, Button } from '../components/UI';
+import { saveProfile, loadProfile } from '../db/expenseStore';
+
+/* =========================================================
+   DESIGN TOKENS (Matched with DashboardScreen)
+========================================================= */
+
+const GENDER_OPTIONS = ['Male', 'Female', 'Other'];
+
+/* =========================================================
+   HELPERS
+========================================================= */
+
+const getInitials = fullName => {
+  const cleaned = String(fullName || '').trim();
+  if (!cleaned) return 'US';
+  const parts = cleaned.split(/\s+/);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] || ''}${parts[parts.length - 1][0] || ''}`.toUpperCase();
+};
+
+const formatDisplayDate = date => {
+  if (!date || Number.isNaN(date.getTime())) return 'Select date';
+  try {
+    return date.toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return `${date.getDate()}/${date.getMonth() + 1}/${date.getFullYear()}`;
+  }
+};
+
+/* =========================================================
+   PROFILE SCREEN
+========================================================= */
+
+export default function ProfileScreen() {
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [dob, setDob] = useState(new Date());
+  const [address, setAddress] = useState('');
+  const [gender, setGender] = useState('');
+  const [imageUri, setImageUri] = useState(null);
+  const [open, setOpen] = useState(false);
+
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+
+    (async () => {
+      try {
+        const p = await loadProfile();
+        if (!active || !p) return;
+
+        setName(p.name || '');
+        setEmail(p.email || '');
+        setPhone(p.phone || '');
+        setAddress(p.address || '');
+        setGender(p.gender || '');
+        setImageUri(p.imageUri || null);
+
+        if (p.dob) {
+          const parts = String(p.dob).split('/');
+          if (parts.length === 3) {
+            const [d, m, y] = parts;
+            const parsed = new Date(Number(y), Number(m) - 1, Number(d));
+            if (!Number.isNaN(parsed.getTime())) {
+              setDob(parsed);
+            }
+          }
+        }
+      } catch {
+        Alert.alert('Error', 'Unable to load profile details.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isProfileComplete = useMemo(() => {
+    return Boolean(
+      name.trim() &&
+        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) &&
+        /^\d{10}$/.test(phone.trim()) &&
+        gender &&
+        address.trim(),
+    );
+  }, [name, email, phone, gender, address]);
+
+  const initials = useMemo(() => getInitials(name), [name]);
+
+  const pickPhoto = async () => {
+    try {
+      const r = await launchImageLibrary({
+        mediaType: 'photo',
+        quality: 0.8,
+        selectionLimit: 1,
+      });
+
+      if (r?.didCancel) return;
+      if (r?.errorMessage) {
+        Alert.alert('Photo Error', r.errorMessage);
+        return;
+      }
+
+      if (r?.assets?.[0]?.uri) {
+        setImageUri(r.assets[0].uri);
+      }
+    } catch {
+      Alert.alert('Error', 'Could not open photo library.');
+    }
+  };
+
+  const handleSave = async () => {
+    const cleanName = name.trim();
+    const cleanEmail = email.trim();
+    const cleanPhone = phone.trim();
+    const cleanAddress = address.trim();
+
+    if (!cleanName) {
+      return Alert.alert('Validation', 'Please enter your full name.');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return Alert.alert('Validation', 'Please enter a valid email address.');
+    }
+    if (!/^\d{10}$/.test(cleanPhone)) {
+      return Alert.alert('Validation', 'Phone number must be 10 digits.');
+    }
+    if (!gender) {
+      return Alert.alert('Validation', 'Please select your gender.');
+    }
+    if (!cleanAddress) {
+      return Alert.alert('Validation', 'Please enter your address.');
+    }
+
+    setSaving(true);
+    try {
+      await saveProfile({
+        name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        dob: `${dob.getDate()}/${dob.getMonth() + 1}/${dob.getFullYear()}`,
+        address: cleanAddress,
+        gender,
+        imageUri,
+      });
+
+      setName(cleanName);
+      setEmail(cleanEmail);
+      setPhone(cleanPhone);
+      setAddress(cleanAddress);
+
+      Alert.alert('Saved', 'Your profile has been updated successfully.');
+    } catch {
+      Alert.alert('Error', 'Failed to save profile. Please try again.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+        <StatusBar backgroundColor={COLORS.bg} barStyle="dark-content" />
+        <View style={styles.centerLoading}>
+          <ActivityIndicator size="small" color={COLORS.accentDark} />
+          <Text style={styles.loadingText}>Loading profile...</Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+      <StatusBar backgroundColor={COLORS.bg} barStyle="dark-content" />
+
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <ScrollView
+          style={styles.container}
+          contentContainerStyle={styles.contentContainer}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+        >
+          {/* PAGE HEADER */}
+          <View style={styles.header}>
+            <Text style={styles.headerEyebrow}>ACCOUNT SETTINGS</Text>
+            <Text style={styles.headerTitle}>User Profile</Text>
+          </View>
+
+          {/* PROFILE HERO CARD */}
+          <View style={styles.heroCard}>
+            <View style={styles.heroGlow} pointerEvents="none" />
+
+            <View style={styles.heroTopRow}>
+              <Text style={styles.heroTag}>PERSONAL ACCOUNT</Text>
+              <View
+                style={[
+                  styles.statusPill,
+                  !isProfileComplete && styles.statusPillIncomplete,
+                ]}
+              >
+                <View
+                  style={[
+                    styles.statusDot,
+                    {
+                      backgroundColor: isProfileComplete
+                        ? COLORS.accent
+                        : COLORS.warningDot,
+                    },
+                  ]}
+                />
+                <Text style={styles.statusText}>
+                  {isProfileComplete ? 'Complete' : 'Incomplete'}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.avatarRow}>
+              <TouchableOpacity
+                onPress={pickPhoto}
+                activeOpacity={0.8}
+                style={styles.avatarWrapper}
+              >
+                {imageUri ? (
+                  <Image source={{ uri: imageUri }} style={styles.avatarImage} />
+                ) : (
+                  <View style={styles.avatarPlaceholder}>
+                    <Text style={styles.avatarInitials}>{initials}</Text>
+                  </View>
+                )}
+
+                <View style={styles.avatarEditBadge}>
+                  <Text style={styles.avatarEditText}>+</Text>
+                </View>
+              </TouchableOpacity>
+
+              <View style={styles.heroInfo}>
+                <Text style={styles.heroName} numberOfLines={1}>
+                  {name.trim() || 'Set Your Name'}
+                </Text>
+                <Text style={styles.heroEmail} numberOfLines={1}>
+                  {email.trim() || 'Add your email & contact details'}
+                </Text>
+
+                <View style={styles.photoActionsRow}>
+                  <TouchableOpacity
+                    onPress={pickPhoto}
+                    activeOpacity={0.75}
+                    style={styles.photoActionBtn}
+                  >
+                    <Text style={styles.photoActionText}>
+                      {imageUri ? 'Change Photo' : 'Upload Photo'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  {imageUri ? (
+                    <TouchableOpacity
+                      onPress={() => setImageUri(null)}
+                      activeOpacity={0.75}
+                      style={styles.photoRemoveBtn}
+                    >
+                      <Text style={styles.photoRemoveText}>Remove</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              </View>
+            </View>
+          </View>
+
+          {/* SECTION 1: PERSONAL INFORMATION */}
+          <Text style={styles.sectionTitle}>Personal Information</Text>
+
+          <View style={styles.formCard}>
+            <Field
+              label="Full Name *"
+              value={name}
+              onChangeText={setName}
+              placeholder="Enter your full name"
+              autoCapitalize="words"
+            />
+
+            {/* DATE OF BIRTH PICKER */}
+            <View style={styles.inputGroup}>
+              <Text style={styles.fieldLabel}>Date of Birth *</Text>
+              <TouchableOpacity
+                onPress={() => setOpen(true)}
+                activeOpacity={0.75}
+                style={styles.dateButton}
+              >
+                <Text style={styles.dateButtonText}>
+                  {formatDisplayDate(dob)}
+                </Text>
+                <Text style={styles.dateButtonAction}>Change</Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* SEGMENTED GENDER SELECTOR */}
+            <View style={styles.inputGroupLast}>
+              <Text style={styles.fieldLabel}>Gender *</Text>
+              <View style={styles.genderRow}>
+                {GENDER_OPTIONS.map(option => {
+                  const selected = gender === option;
+                  return (
+                    <TouchableOpacity
+                      key={option}
+                      onPress={() => setGender(option)}
+                      activeOpacity={0.75}
+                      style={[
+                        styles.genderChip,
+                        selected && styles.genderChipSelected,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.genderChipText,
+                          selected && styles.genderChipTextSelected,
+                        ]}
+                      >
+                        {option}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+          </View>
+
+          {/* SECTION 2: CONTACT & ADDRESS */}
+          <Text style={styles.sectionTitle}>Contact & Address</Text>
+
+          <View style={styles.formCard}>
+            <Field
+              label="Email Address *"
+              value={email}
+              onChangeText={setEmail}
+              keyboardType="email-address"
+              autoCapitalize="none"
+              placeholder="you@example.com"
+            />
+
+            <Field
+              label="Phone Number *"
+              value={phone}
+              onChangeText={text => setPhone(text.replace(/[^0-9]/g, ''))}
+              keyboardType="phone-pad"
+              maxLength={10}
+              placeholder="10-digit mobile number"
+            />
+
+            <Field
+              label="Address *"
+              value={address}
+              onChangeText={setAddress}
+              multiline
+              placeholder="House no., street, city, state"
+            />
+          </View>
+
+          {/* SAVE CTA */}
+          <View style={styles.saveContainer}>
+            <Button
+              title="Save Profile"
+              onPress={handleSave}
+              loading={saving}
+            />
+            <Text style={styles.helperNote}>
+              Profile information is stored locally on this device.
+            </Text>
+          </View>
+        </ScrollView>
+      </KeyboardAvoidingView>
+
+      <DatePicker
+        modal
+        open={open}
+        date={dob}
+        mode="date"
+        maximumDate={new Date()}
+        onConfirm={selectedDate => {
+          setDob(selectedDate);
+          setOpen(false);
+        }}
+        onCancel={() => setOpen(false)}
+      />
+    </SafeAreaView>
+  );
+}
+
+/* =========================================================
+   STYLES
+========================================================= */
+
+const cardShadow = Platform.select({
+  ios: {
+    shadowColor: '#0F172A',
+    shadowOpacity: 0.05,
+    shadowOffset: { width: 0, height: 4 },
+    shadowRadius: 12,
+  },
+  android: {
+    elevation: 2,
+  },
+});
+
+const styles = StyleSheet.create({
+  flex: {
+    flex: 1,
+  },
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  container: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  contentContainer: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 40,
+  },
+  centerLoading: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 10,
+  },
+  loadingText: {
+    fontSize: 13,
+    fontWeight: '500',
+    color: COLORS.textSecondary,
+  },
+
+  /* HEADER */
+  header: {
+    marginBottom: 18,
+  },
+  headerEyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.4,
+    color: COLORS.textMuted,
+    marginBottom: 4,
+  },
+  headerTitle: {
+    fontSize: 24,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    color: COLORS.textPrimary,
+  },
+
+  /* HERO CARD */
+  heroCard: {
+    backgroundColor: COLORS.heroBg,
+    borderRadius: 22,
+    padding: 20,
+    marginBottom: 26,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: COLORS.heroBorder,
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0F172A',
+        shadowOpacity: 0.2,
+        shadowOffset: { width: 0, height: 10 },
+        shadowRadius: 20,
+      },
+      android: {
+        elevation: 6,
+      },
+    }),
+  },
+  heroGlow: {
+    position: 'absolute',
+    top: -60,
+    right: -40,
+    width: 160,
+    height: 160,
+    borderRadius: 80,
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+  },
+  heroTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 18,
+  },
+  heroTag: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.3,
+    color: '#94A3B8',
+  },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.3)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  statusPillIncomplete: {
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderColor: 'rgba(245, 158, 11, 0.3)',
+  },
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: 6,
+  },
+  statusText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#F8FAFC',
+  },
+  avatarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  avatarWrapper: {
+    position: 'relative',
+  },
+  avatarImage: {
+    width: 78,
+    height: 78,
+    borderRadius: 39,
+    borderWidth: 2,
+    borderColor: COLORS.accent,
+  },
+  avatarPlaceholder: {
+    width: 78,
+    height: 78,
+    borderRadius: 39,
+    backgroundColor: '#1E293B',
+    borderWidth: 2,
+    borderColor: 'rgba(16, 185, 129, 0.45)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  avatarInitials: {
+    fontSize: 24,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    letterSpacing: 0.8,
+  },
+  avatarEditBadge: {
+    position: 'absolute',
+    right: -2,
+    bottom: -2,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: COLORS.accent,
+    borderWidth: 2,
+    borderColor: COLORS.heroBg,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  avatarEditText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+    lineHeight: 17,
+  },
+  heroInfo: {
+    flex: 1,
+    marginLeft: 16,
+  },
+  heroName: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    letterSpacing: -0.3,
+  },
+  heroEmail: {
+    fontSize: 12,
+    fontWeight: '500',
+    color: '#94A3B8',
+    marginTop: 4,
+  },
+  photoActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 12,
+  },
+  photoActionBtn: {
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  photoActionText: {
+    color: '#F8FAFC',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  photoRemoveBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  photoRemoveText: {
+    color: '#FCA5A5',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+
+  /* SECTIONS & CARDS */
+  sectionTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+    color: COLORS.textPrimary,
+    marginBottom: 10,
+  },
+  formCard: {
+    backgroundColor: COLORS.surface,
+    borderRadius: 18,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 22,
+    ...cardShadow,
+  },
+  inputGroup: {
+    marginBottom: 16,
+  },
+  inputGroupLast: {
+    marginBottom: 2,
+  },
+  fieldLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+    marginBottom: 8,
+  },
+
+  /* DATE PICKER FIELD */
+  dateButton: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+  },
+  dateButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: COLORS.textPrimary,
+    fontVariant: ['tabular-nums'],
+  },
+  dateButtonAction: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.accentDark,
+  },
+
+  /* GENDER SEGMENTED CONTROL */
+  genderRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  genderChip: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+  },
+  genderChipSelected: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accentDark,
+  },
+  genderChipText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  genderChipTextSelected: {
+    color: '#065F46',
+    fontWeight: '800',
+  },
+
+  /* FOOTER / SAVE */
+  saveContainer: {
+    marginTop: 4,
+  },
+  helperNote: {
+    fontSize: 12,
+    fontWeight: '500',
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginTop: 14,
+  },
+});
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\screens\RegisterScreen.js =====
+import React, { useMemo, useState } from 'react';
+import {
+  View,
+  Text,
+  Alert,
+  ScrollView,
+  TouchableOpacity,
+  KeyboardAvoidingView,
+  Platform,
+  StyleSheet,
+  StatusBar,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { Field, Button } from '../components/UI';
+import { register } from '../services/auth';
+import { getErrorMessage } from '../services/api';
+import { COLORS, RADIUS, SHADOWS } from '../theme/tokens';
+
+export default function RegisterScreen({ navigation }) {
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const passwordValid = password.length >= 8;
+  const passwordsMatch = useMemo(
+    () => confirm.length > 0 && password === confirm,
+    [password, confirm],
+  );
+
+  const handleSubmit = async () => {
+    const cleanName = name.trim();
+    const cleanEmail = email.trim();
+
+    if (cleanName.length < 5) {
+      return Alert.alert('Validation', 'Name must be at least 5 characters.');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return Alert.alert('Validation', 'Please enter a valid email address.');
+    }
+    if (password.length < 8) {
+      return Alert.alert(
+        'Validation',
+        'Password must be at least 8 characters.',
+      );
+    }
+    if (password !== confirm) {
+      return Alert.alert('Validation', 'Passwords do not match.');
+    }
+
+    setLoading(true);
+    try {
+      const data = await register(cleanName, cleanEmail, password);
+      Alert.alert(
+        data?.offline ? 'Account Saved Offline' : 'Account Created',
+        data?.message ||
+          (data?.offline
+            ? 'Your account is saved on this device and will sync automatically when the server is available.'
+            : 'Registration successful. You can now sign in.'),
+        [{ text: 'OK', onPress: () => navigation.goBack() }],
+      );
+    } catch (e) {
+      Alert.alert(
+        'Registration Failed',
+        await getErrorMessage(e, 'Unable to register.'),
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['left', 'right', 'bottom']}>
+      <StatusBar barStyle="dark-content" backgroundColor={COLORS.bg} />
+
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {/* HEADER */}
+          <View style={styles.header}>
+            <Text style={styles.eyebrow}>NEW ACCOUNT</Text>
+            <Text style={styles.title}>Create your account</Text>
+            <Text style={styles.subtitle}>
+              Track expenses offline and sync securely whenever you&apos;re online.
+            </Text>
+          </View>
+
+          {/* FORM CARD */}
+          <View style={styles.card}>
+            <Field
+              label="Full Name *"
+              value={name}
+              onChangeText={setName}
+              placeholder="Minimum 5 characters"
+              autoCapitalize="words"
+            />
+
+            <Field
+              label="Email Address *"
+              value={email}
+              onChangeText={setEmail}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="email-address"
+              placeholder="you@example.com"
+            />
+
+            <View style={styles.passwordWrapper}>
+              <Field
+                label="Password *"
+                value={password}
+                onChangeText={setPassword}
+                secureTextEntry={!showPassword}
+                placeholder="Minimum 8 characters"
+                style={styles.passwordInput}
+              />
+              <TouchableOpacity
+                onPress={() => setShowPassword(prev => !prev)}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                style={styles.toggleBtn}
+              >
+                <Text style={styles.toggleText}>
+                  {showPassword ? 'Hide' : 'Show'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <Field
+              label="Confirm Password *"
+              value={confirm}
+              onChangeText={setConfirm}
+              secureTextEntry={!showPassword}
+              placeholder="Re-enter your password"
+            />
+
+            {/* LIVE PASSWORD CHECKLIST */}
+            {(password.length > 0 || confirm.length > 0) && (
+              <View style={styles.checklist}>
+                <Text
+                  style={[
+                    styles.checkItem,
+                    passwordValid && styles.checkItemPassed,
+                  ]}
+                >
+                  {passwordValid ? '✓' : '•'} At least 8 characters
+                </Text>
+                {confirm.length > 0 && (
+                  <Text
+                    style={[
+                      styles.checkItem,
+                      passwordsMatch
+                        ? styles.checkItemPassed
+                        : styles.checkItemError,
+                    ]}
+                  >
+                    {passwordsMatch ? '✓ Passwords match' : '✕ Passwords do not match'}
+                  </Text>
+                )}
+              </View>
+            )}
+
+            <Button
+              title="Create Account"
+              onPress={handleSubmit}
+              loading={loading}
+            />
+          </View>
+
+          {/* BACK TO LOGIN */}
+          <TouchableOpacity
+            onPress={() => navigation.goBack()}
+            activeOpacity={0.75}
+            style={styles.footerLink}
+          >
+            <Text style={styles.footerText}>
+              Already have an account?{' '}
+              <Text style={styles.footerTextAccent}>Sign In</Text>
+            </Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </KeyboardAvoidingView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  scrollContent: {
+    flexGrow: 1,
+    paddingHorizontal: 22,
+    paddingTop: 12,
+    paddingBottom: 32,
+  },
+  header: {
+    marginBottom: 20,
+  },
+  eyebrow: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.4,
+    color: COLORS.accentDark,
+    marginBottom: 6,
+  },
+  title: {
+    fontSize: 26,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    color: COLORS.textPrimary,
+  },
+  subtitle: {
+    fontSize: 14,
+    color: COLORS.textSecondary,
+    marginTop: 6,
+    lineHeight: 20,
+  },
+  card: {
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.xl,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    ...SHADOWS.card,
+  },
+  passwordWrapper: {
+    position: 'relative',
+  },
+  passwordInput: {
+    paddingRight: 60,
+  },
+  toggleBtn: {
+    position: 'absolute',
+    right: 14,
+    top: 39,
+  },
+  toggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.accentDark,
+  },
+  checklist: {
+    backgroundColor: COLORS.bg,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 10,
+    gap: 4,
+  },
+  checkItem: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.textMuted,
+  },
+  checkItemPassed: {
+    color: COLORS.successText,
+  },
+  checkItemError: {
+    color: COLORS.dangerText,
+  },
+  footerLink: {
+    paddingVertical: 20,
+    alignItems: 'center',
+  },
+  footerText: {
+    fontSize: 14,
+    color: COLORS.textSecondary,
+  },
+  footerTextAccent: {
+    fontWeight: '700',
+    color: COLORS.accentDark,
+  },
+});
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\services\api.js =====
+import axios from 'axios';
+import { getToken } from './session';
+import { API_BASE_URL } from '../config';
+
+
+const api = axios.create({ baseURL: API_BASE_URL, timeout: 30000 });
+api.interceptors.request.use(async config => {
+  const token = await getToken();
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+export default api;
+
+export async function getErrorMessage(
+  error,
+  fallback = 'Something went wrong',
+) {
+  const data = error?.response?.data;
+  if (typeof data === 'string') return data;
+  return data?.message || data?.title || error?.message || fallback;
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\services\auth.js =====
+import api from './api';
+import {saveToken, clearToken, saveOfflineSession} from './session';
+import {getLocalUserByEmail, saveLocalUser} from '../db/userStore';
+import {saveOfflineCredential, verifyOfflineCredential} from './offlineCredentialStore';
+
+const isNetworkError = error => !error?.response || error.code === 'ERR_NETWORK' || error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT';
+
+export async function login(email, password) {
+  const normalizedEmail = email.trim().toLowerCase();
+  try {
+    const {data} = await api.post('api/Auth/Login', {email: normalizedEmail, password});
+    if (!data?.token) throw new Error(data?.message || 'Login response did not contain token');
+    // Save local verifier after successful server authentication for future offline login.
+    await saveOfflineCredential(normalizedEmail, password);
+    await saveLocalUser({name: data.name || data.user?.name || normalizedEmail, email: normalizedEmail,
+      serverId: data.userId || data.id || data.user?.id || 0, syncStatus: 'SYNCED'});
+    await saveToken(data.token);
+    return {...data, offline: false};
+  } catch (error) {
+    if (!isNetworkError(error)) throw error;
+    const localUser = await getLocalUserByEmail(normalizedEmail);
+    if (!localUser || !localUser.isActive) throw new Error('Server unavailable. This account has not been saved on this device for offline login.');
+    const valid = await verifyOfflineCredential(normalizedEmail, password);
+    if (!valid) throw new Error('Incorrect email or password.');
+    await saveOfflineSession(normalizedEmail);
+    return {offline: true, user: localUser, message: 'Logged in offline. Sync will happen when server is available.'};
+  }
+}
+
+export async function register(name, email, password) {
+  const normalizedEmail = email.trim().toLowerCase();
+  try {
+    const {data} = await api.post('api/Auth/Register', {name, email: normalizedEmail, password});
+    await saveOfflineCredential(normalizedEmail, password);
+    await saveLocalUser({name, email: normalizedEmail, serverId: data?.userId || data?.id || 0, syncStatus: 'SYNCED'});
+    return {...data, offline: false};
+  } catch (error) {
+    if (!isNetworkError(error)) throw error;
+    const existing = await getLocalUserByEmail(normalizedEmail);
+    if (existing) throw new Error('This email is already registered on this device. Please login instead.');
+    await saveOfflineCredential(normalizedEmail, password);
+    await saveLocalUser({name, email: normalizedEmail, syncStatus: 'PENDING_SYNC'});
+    return {offline: true, pendingSync: true, message: 'Account saved on this device. It will be registered when server is available.'};
+  }
+}
+
+export async function logout() {
+  await clearToken();
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\services\authSyncService.js =====
+import api from './api';
+import {pendingLocalUsers, markLocalUserSynced, updateLocalUserSyncStatus} from '../db/userStore';
+import {getOfflineCredential} from './offlineCredentialStore';
+import {saveToken, getOfflineSessionEmail, isOfflineSession} from './session';
+
+let running = false;
+
+export async function upgradeOfflineSession() {
+  if (!(await isOfflineSession())) return false;
+  const email = await getOfflineSessionEmail();
+  if (!email) return false;
+  const password = await getOfflineCredential(email);
+  if (!password) return false;
+  try {
+    const {data} = await api.post('api/Auth/Login', {email, password});
+    if (!data?.token) return false;
+    await saveToken(data.token);
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+export async function syncPendingUsers() {
+  if (running) return {processed: 0, skipped: true};
+  running = true;
+  let processed = 0;
+  try {
+    const users = await pendingLocalUsers();
+    for (const user of users) {
+      const password = await getOfflineCredential(user.email);
+      if (!password) {
+        await updateLocalUserSyncStatus(user.email, 'SYNC_FAILED', 'Pending credential unavailable');
+        continue;
+      }
+      try {
+        const {data} = await api.post('api/Auth/Register', {
+          name: user.name,
+          email: user.email,
+          password,
+        });
+        const serverId = data?.userId || data?.id || data?.user?.id || 0;
+        await markLocalUserSynced(user.email, serverId);
+        // Upgrade an offline session to a real server session when credentials are accepted.
+        try {
+          const loginResult = await api.post('api/Auth/Login', {email: user.email, password});
+          if (loginResult?.data?.token) await saveToken(loginResult.data.token);
+        } catch (loginError) {
+          // Account sync remains successful; user can perform an online login later.
+        }
+        processed += 1;
+      } catch (error) {
+        // A server-side validation/conflict error is not treated as a successful sync.
+        const message = error?.response?.data?.message || error?.response?.data?.title || error?.message || 'Registration sync failed';
+        await updateLocalUserSyncStatus(user.email, 'PENDING_SYNC', message);
+      }
+    }
+    return {processed};
+  } finally {
+    running = false;
+  }
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\services\networkService.js =====
+import NetInfo from '@react-native-community/netinfo';
+
+export function subscribeNetwork(callback) {
+  return NetInfo.addEventListener(state => {
+    callback(Boolean(state.isConnected && state.isInternetReachable !== false));
+  });
+}
+
+export async function isNetworkAvailable() {
+  const state = await NetInfo.fetch();
+  return Boolean(state.isConnected && state.isInternetReachable !== false);
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\services\offlineCredentialStore.js =====
+import * as Keychain from 'react-native-keychain';
+
+const SERVICE_PREFIX = 'com.example.smartexpensetracker.offline-credential.';
+const serviceFor = email => SERVICE_PREFIX + email.trim().toLowerCase();
+
+// Password is stored only in OS-backed secure storage (Keychain/Android Keystore-backed storage), never SQLite.
+export async function saveOfflineCredential(email, password) {
+  return Keychain.setGenericPassword(email.trim().toLowerCase(), password, {
+    service: serviceFor(email),
+    accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+  });
+}
+
+export async function verifyOfflineCredential(email, password) {
+  const result = await Keychain.getGenericPassword({service: serviceFor(email)});
+  return Boolean(result && result.password === password);
+}
+
+export async function getOfflineCredential(email) {
+  const result = await Keychain.getGenericPassword({service: serviceFor(email)});
+  return result ? result.password : null;
+}
+
+export async function clearOfflineCredential(email) {
+  return Keychain.resetGenericPassword({service: serviceFor(email)});
+}
+
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\services\session.js =====
+import * as Keychain from 'react-native-keychain';
+
+// Same service name rakha hai taaki existing users logout na hon
+const SERVICE = 'com.example.smartexpensetracker.session';
+const OFFLINE_PREFIX = 'OFFLINE_SESSION:';
+
+const KEYCHAIN_OPTIONS = {
+  service: SERVICE,
+  accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+};
+
+async function writeSession(payload) {
+  await Keychain.setGenericPassword('auth', JSON.stringify(payload), KEYCHAIN_OPTIONS);
+}
+
+/**
+ * Returns normalized session object:
+ * { mode: 'online' | 'offline' | 'none', accessToken: '', refreshToken: '', email: '' }
+ */
+export async function getSession() {
+  try {
+    const item = await Keychain.getGenericPassword({ service: SERVICE });
+    if (!item || !item.password) {
+      return { mode: 'none', accessToken: '', refreshToken: '', email: '' };
+    }
+
+    const raw = item.password.trim();
+
+    // New JSON format
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw);
+      return {
+        mode: parsed.mode || 'none',
+        accessToken: parsed.accessToken || '',
+        refreshToken: parsed.refreshToken || '',
+        email: parsed.email || '',
+      };
+    }
+
+    // Legacy offline string format ("OFFLINE_SESSION:email")
+    if (raw.startsWith(OFFLINE_PREFIX)) {
+      return {
+        mode: 'offline',
+        accessToken: '',
+        refreshToken: '',
+        email: raw.slice(OFFLINE_PREFIX.length),
+      };
+    }
+
+    // Legacy online plain JWT format
+    return {
+      mode: 'online',
+      accessToken: raw,
+      refreshToken: '',
+      email: '',
+    };
+  } catch {
+    return { mode: 'none', accessToken: '', refreshToken: '', email: '' };
+  }
+}
+
+export async function saveToken(token, refreshToken = '') {
+  const clean = String(token || '').trim();
+  if (!clean) {
+    await clearToken();
+    return;
+  }
+
+  // Safety guard agar koi legacy caller direct OFFLINE_PREFIX pass kar de
+  if (clean.startsWith(OFFLINE_PREFIX)) {
+    await saveOfflineSession(clean.slice(OFFLINE_PREFIX.length));
+    return;
+  }
+
+  await writeSession({
+    mode: 'online',
+    accessToken: clean,
+    refreshToken: String(refreshToken || '').trim(),
+    email: '',
+  });
+}
+
+export async function saveOfflineSession(email) {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  await writeSession({
+    mode: 'offline',
+    accessToken: '',
+    refreshToken: '',
+    email: normalizedEmail,
+  });
+}
+
+// Legacy-compatible: returns JWT for online, "OFFLINE_SESSION:email" for offline, or ""
+export async function getToken() {
+  const session = await getSession();
+  if (session.mode === 'online') return session.accessToken;
+  if (session.mode === 'offline') return OFFLINE_PREFIX + session.email;
+  return '';
+}
+
+// Sirf real API calls ke liye — offline mode mein empty string deta hai
+export async function getAuthAccessToken() {
+  const session = await getSession();
+  return session.mode === 'online' ? session.accessToken : '';
+}
+
+export async function getRefreshToken() {
+  const session = await getSession();
+  return session.mode === 'online' ? session.refreshToken : '';
+}
+
+export async function isOfflineSession() {
+  const session = await getSession();
+  return session.mode === 'offline';
+}
+
+export async function getOfflineSessionEmail() {
+  const session = await getSession();
+  return session.mode === 'offline' ? session.email : '';
+}
+
+export async function clearToken() {
+  try {
+    await Keychain.resetGenericPassword({ service: SERVICE });
+  } catch {
+    // Already cleared or keystore reset
+  }
+}
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\services\sync.js =====
+import apiClient from '../core/api/apiClient';
+import { getSession } from './session';
+import { isNetworkAvailable, subscribeNetwork } from './networkService';
+import { syncPendingUsers, upgradeOfflineSession } from './authSyncService';
+import {
+  getPendingSyncExpenses,
+  applySyncResults,
+  markSyncFailed,
+  mergeServerExpenses,
+} from '../db/expenseStore';
+
+// Aapke ASP.NET Core backend ke hisaab se:
+const USE_BATCH_ENDPOINT = false; // Batch endpoint add karne par true karein
+const BATCH_SYNC_ENDPOINT = 'api/Expense/Sync';
+const EXPENSE_BASE_ENDPOINT = 'api/Expense';
+
+let activeSyncPromise = null;
+
+async function runSyncInternal({ silent = false, pullRemote = false } = {}) {
+  // 1. Network check (via unified networkService)
+  const online = await isNetworkAvailable();
+  if (!online) {
+    if (silent) return 0;
+    throw new Error(
+      'No internet connection. Your expenses are safely stored on this device.',
+    );
+  }
+
+  // 2. Offline-registered users ko pehle server par register karein,
+  //    aur offline session ko real JWT session mein upgrade karein
+  await syncPendingUsers().catch(() => {});
+  await upgradeOfflineSession().catch(() => {});
+
+  // 3. Ab updated session check karein
+  const session = await getSession();
+  if (session.mode !== 'online' || !session.accessToken) {
+    if (silent) return 0;
+    throw new Error(
+      'Unable to authenticate with server. Please sign in again to sync.',
+    );
+  }
+
+  // 4. Pending local expenses upload karein
+  const pending = await getPendingSyncExpenses();
+  let processedCount = 0;
+
+  if (pending.length > 0) {
+    if (USE_BATCH_ENDPOINT) {
+      const payload = pending.map(item => ({
+        localId: item.localId,
+        serverId: item.serverId,
+        title: item.title,
+        category: item.category,
+        amount: item.amount,
+        expenseDate: item.expenseDate,
+        notes: item.notes,
+        isDeleted: item.isDeleted,
+        updatedAt: item.updatedAt,
+      }));
+
+      const res = await apiClient.post(BATCH_SYNC_ENDPOINT, {
+        expenses: payload,
+      });
+
+      const serverMap = new Map();
+      const syncedList = res.data?.synced || res.data?.data || [];
+      if (Array.isArray(syncedList)) {
+        syncedList.forEach(s => {
+          if (s.localId) {
+            serverMap.set(s.localId, s.serverId || s.id || s._id || null);
+          }
+        });
+      }
+
+      const results = pending.map(item => ({
+        localId: item.localId,
+        serverId: serverMap.get(item.localId) || item.serverId,
+        deleted: item.isDeleted,
+      }));
+
+      await applySyncResults(results);
+      processedCount = results.length;
+    } else {
+      const succeeded = [];
+
+      for (const item of pending) {
+        try {
+          if (item.isDeleted) {
+            if (item.serverId) {
+              await apiClient.delete(`${EXPENSE_BASE_ENDPOINT}/${item.serverId}`);
+            }
+            succeeded.push({ localId: item.localId, deleted: true });
+          } else if (item.serverId) {
+            await apiClient.put(`${EXPENSE_BASE_ENDPOINT}/${item.serverId}`, {
+              id: Number(item.serverId) || item.serverId,
+              localId: item.localId,
+              title: item.title,
+              category: item.category,
+              amount: item.amount,
+              expenseDate: item.expenseDate,
+              notes: item.notes,
+            });
+            succeeded.push({
+              localId: item.localId,
+              serverId: item.serverId,
+              deleted: false,
+            });
+          } else {
+            const res = await apiClient.post(EXPENSE_BASE_ENDPOINT, {
+              localId: item.localId,
+              title: item.title,
+              category: item.category,
+              amount: item.amount,
+              expenseDate: item.expenseDate,
+              notes: item.notes,
+            });
+            const newServerId =
+              res.data?.id || res.data?._id || res.data?.data?.id || null;
+            succeeded.push({
+              localId: item.localId,
+              serverId: newServerId ? String(newServerId) : null,
+              deleted: false,
+            });
+          }
+        } catch (itemError) {
+          await markSyncFailed(item.localId, itemError?.message);
+        }
+      }
+
+      await applySyncResults(succeeded);
+      processedCount = succeeded.length;
+    }
+  }
+
+  // 5. Optional remote pull
+  if (pullRemote) {
+    const res = await apiClient.get(EXPENSE_BASE_ENDPOINT);
+    const remoteItems = Array.isArray(res.data)
+      ? res.data
+      : res.data?.data || res.data?.expenses || [];
+    await mergeServerExpenses(remoteItems);
+  }
+
+  return processedCount;
+}
+
+export function syncExpenses(options = {}) {
+  if (!activeSyncPromise) {
+    activeSyncPromise = runSyncInternal(options).finally(() => {
+      activeSyncPromise = null;
+    });
+  }
+  return activeSyncPromise;
+}
+
+export function startAutoSyncListener(onSynced) {
+  let wasOffline = false;
+
+  return subscribeNetwork(online => {
+    if (!online) {
+      wasOffline = true;
+      return;
+    }
+
+    if (wasOffline && online) {
+      wasOffline = false;
+      syncExpenses({ silent: true })
+        .then(count => {
+          if (count > 0 && onSynced) {
+            onSynced(count);
+          }
+        })
+        .catch(() => {});
+    }
+  });
+}
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\theme\tokens.js =====
+import { Platform } from 'react-native';
+
+export const COLORS = {
+  bg: '#F8FAFC',
+  surface: '#FFFFFF',
+  border: '#E2E8F0',
+  divider: '#F1F5F9',
+
+  heroBg: '#0F172A',
+  heroSurface: '#1E293B',
+  heroBorder: 'rgba(255, 255, 255, 0.08)',
+
+  accent: '#10B981',
+  accentDark: '#059669',
+  accentSoft: '#ECFDF5',
+
+  textPrimary: '#0F172A',
+  textSecondary: '#475569',
+  textMuted: '#94A3B8',
+
+  successBg: '#ECFDF5',
+  successText: '#047857',
+  successDot: '#10B981',
+
+  warningBg: '#FFFBEB',
+  warningText: '#B45309',
+  warningDot: '#F59E0B',
+
+  dangerBg: '#FEF2F2',
+  dangerBorder: '#FECACA',
+  dangerText: '#DC2626',
+};
+
+export const RADIUS = {
+  sm: 8,
+  md: 12,
+  lg: 18,
+  xl: 22,
+  pill: 999,
+};
+
+export const SPACING = {
+  xs: 6,
+  sm: 10,
+  md: 16,
+  lg: 20,
+  xl: 26,
+};
+
+export const SHADOWS = {
+  card: Platform.select({
+    ios: {
+      shadowColor: '#0F172A',
+      shadowOpacity: 0.05,
+      shadowOffset: { width: 0, height: 4 },
+      shadowRadius: 12,
+    },
+    android: {
+      elevation: 2,
+    },
+  }),
+  hero: Platform.select({
+    ios: {
+      shadowColor: '#0F172A',
+      shadowOpacity: 0.22,
+      shadowOffset: { width: 0, height: 10 },
+      shadowRadius: 20,
+    },
+    android: {
+      elevation: 6,
+    },
+  }),
+};
+
+===== FILE: D:\Expense Tracker React\React-Expense-Tracker\src\config.js =====
+import Config from 'react-native-config';
+
+export const APP_ENV = Config.APP_ENV || (__DEV__ ? 'development' : 'production');
+
+export const API_BASE_URL = (
+  Config.API_BASE_URL ||
+  (__DEV__ ? 'http://10.247.203.1:5237' : 'https://api.yourdomain.com')
+).replace(/\/+$/, '');
+
+export const SENTRY_DSN = Config.SENTRY_DSN || '';
+
+export const IS_PROD = APP_ENV === 'production' && !__DEV__;

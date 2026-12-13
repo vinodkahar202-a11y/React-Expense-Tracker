@@ -2,6 +2,7 @@ import axios from 'axios';
 import { getToken } from './session';
 import { API_BASE_URL } from '../config';
 
+
 const api = axios.create({ baseURL: API_BASE_URL, timeout: 30000 });
 api.interceptors.request.use(async config => {
   const token = await getToken();

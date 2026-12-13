@@ -7,51 +7,88 @@ import {
   ActivityIndicator,
   StyleSheet,
 } from 'react-native';
-export function Field({ label, ...props }) {
+import { COLORS, RADIUS } from '../theme/tokens';
+
+const s = StyleSheet.create({
+  field: { marginBottom: 16 },
+  label: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    fontWeight: '600',
+    marginBottom: 8,
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 14,
+    color: COLORS.textPrimary,
+    backgroundColor: COLORS.bg,
+  },
+  button: {
+    backgroundColor: COLORS.heroBg,
+    paddingVertical: 15,
+    paddingHorizontal: 18,
+    borderRadius: RADIUS.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 8,
+  },
+  secondary: {
+    backgroundColor: COLORS.accentSoft,
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+  },
+  disabled: {
+    opacity: 0.7,
+  },
+  buttonText: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+    fontSize: 14,
+  },
+  secondaryText: {
+    color: COLORS.successText,
+  },
+});
+
+export function Field({ label, style, ...props }) {
   return (
     <View style={s.field}>
       <Text style={s.label}>{label}</Text>
-      <TextInput placeholderTextColor="#9CA3AF" style={s.input} {...props} />
+      <TextInput
+        placeholderTextColor={COLORS.textMuted}
+        style={[s.input, style]}
+        {...props}
+      />
     </View>
   );
 }
+
 export function Button({ title, onPress, loading, secondary, style }) {
   return (
     <TouchableOpacity
       disabled={loading}
+      activeOpacity={0.8}
       onPress={onPress}
-      style={[s.button, secondary && s.secondary, style]}
+      style={[
+        s.button,
+        secondary && s.secondary,
+        loading && s.disabled,
+        style,
+      ]}
     >
       {loading ? (
-        <ActivityIndicator color={secondary ? '#166534' : '#fff'} />
+        <ActivityIndicator color={secondary ? COLORS.accentDark : '#FFFFFF'} />
       ) : (
-        <Text style={[s.buttonText, secondary && { color: '#166534' }]}>
+        <Text style={[s.buttonText, secondary && s.secondaryText]}>
           {title}
         </Text>
       )}
     </TouchableOpacity>
   );
 }
+
 export const styles = s;
-const s = StyleSheet.create({
-  field: { marginBottom: 14 },
-  label: { color: '#374151', fontWeight: '600', marginBottom: 6 },
-  input: {
-    borderWidth: 1,
-    borderColor: '#D1D5DB',
-    borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    color: '#111827',
-    backgroundColor: '#fff',
-  },
-  button: {
-    backgroundColor: '#15803D',
-    padding: 15,
-    borderRadius: 12,
-    alignItems: 'center',
-    marginTop: 8,
-  },
-  secondary: { backgroundColor: '#DCFCE7' },
-  buttonText: { color: '#fff', fontWeight: '700', fontSize: 15 },
-});

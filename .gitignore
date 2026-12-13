@@ -73,3 +73,5 @@ yarn-error.log
 !.yarn/releases
 !.yarn/sdks
 !.yarn/versions
+D:\Expense Tracker React\React-Expense-Tracker\.env
+D:\Expense Tracker React\React-Expense-Tracker\.env.production
